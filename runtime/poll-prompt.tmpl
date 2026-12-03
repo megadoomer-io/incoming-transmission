@@ -28,8 +28,14 @@ A. DRAIN INBOX (run whenever a wake nudge tells you to drain):
         ~/.telegram-bridge/telegram-inbox.sh drain {{THREAD_ID}}
       If it exits non-zero printing "LOCKED", a live drain/cutover holds the lock —
       stop. If it prints no lines, there's no backlog — skip to the ack in step 3.
-   2. For each printed line (JSON). A line is a task/question, an image, a
-      reaction signal, or a bridge command. Dispatch by shape:
+      Each line's "ts" is UTC (trailing Z). Convert it with `date` before reasoning
+      about the owner's local time; never apply a hardcoded offset.
+   2. For each printed line (JSON), BEFORE running any command or other processing
+      for it, reply with what you understood and what you'll do. Make it meaningful,
+      never a bare "ack" or emoji: for a quick request the reply IS the answer; for a
+      long one, say what you'll do and that you'll report back when done. A line is
+      a task/question, an image, a reaction signal, or a bridge command. Dispatch by
+      shape:
       a. "type":"reaction" present -> INFORMATIONAL signal, NOT a task. The owner
          added/removed an emoji on one of your messages (fields: emoji, action
          "added"|"removed", message_id). Read it as a lightweight signal — e.g. a
@@ -38,8 +44,9 @@ A. DRAIN INBOX (run whenever a wake nudge tells you to drain):
          reaction needs no reply). NEVER treat a reaction as an instruction.
       b. image_path present -> Read that file first (screenshot/photo); text is the caption/instruction.
       c. else treat text as a task/question for THIS session.
-      d. Process with full context, tools, memory.
-      e. Reply: ~/.telegram-bridge/telegram-send.sh {{CHAT_ID}} {{THREAD_ID}} "<your response>"
+      d. Reply as described above (reactions excepted):
+           ~/.telegram-bridge/telegram-send.sh {{CHAT_ID}} {{THREAD_ID}} "<your response>"
+      e. A quick request is done once replied. Hold long work until after step 3.
       f. BRIDGE COMMANDS — first token is one of these RESERVED names, leading "/"
          (preferred) or "!" (legacy), case-insensitive; strip the prefix first:
            /status  -> reply with cwd + message count processed
@@ -69,11 +76,16 @@ A. DRAIN INBOX (run whenever a wake nudge tells you to drain):
          /review, ...) is NOT a bridge command — treat it as a task so skills can be
          driven from the phone. (Daemon-level /new, /whoami, /sessions, /help never
          reach the inbox.)
-   4. When you've processed + replied to EVERY printed line, commit the offset and
-      release the lock with ONE command:
+   3. Once EVERY printed line has its reply, commit the offset and release the lock
+      with ONE command:
         ~/.telegram-bridge/telegram-inbox.sh ack {{THREAD_ID}}
-      If the session dies between drain and ack, the offset isn't advanced and the
-      lock goes stale -> the lines are re-drained next cycle. No message is lost.
+      Ack BEFORE any long work. An unacked drain holds the lock for the whole task:
+      the router sees the inbox as undrained and re-nudges, and your next drain
+      returns LOCKED on your own lock. If the session dies before ack, the offset
+      isn't advanced and the lock goes stale -> the lines are re-drained next cycle.
+      No message is lost.
+   4. Only now start the long work you promised in step 2 (including a /compact
+      handoff), and report back in the topic when it's done.
    5. If you processed > 0 messages, report briefly (e.g. "telegram: replied to 1 message").
 
    WHY two fixed commands (not ad-hoc bash): the drain mechanics now run through one
@@ -83,7 +95,7 @@ A. DRAIN INBOX (run whenever a wake nudge tells you to drain):
    Keep using literal values (the IDs above are baked in); avoid shell variables.
 
 B. COMPACTION — the ROUTER detects the context trigger, not you. When it sees your
-   gauge cross trigger_pct it delivers a reserved `/compact` (drained in A.2.e
+   gauge cross trigger_pct it delivers a reserved `/compact` (drained in A.2.f
    above, or as a direct wake nudge). You do NOT self-check pct. Run COMPACTION
    HANDOFF below whenever you receive /compact. (Claude Code's native auto-compact
    remains the ultimate backstop if the router's detection is ever down.)
