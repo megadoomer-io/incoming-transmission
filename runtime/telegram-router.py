@@ -647,12 +647,14 @@ def auq_multi_markup(tkey, pending):
     opts = pending.get("options") or []
     selected = set(pending.get("selected") or [])
     qidx = pending.get("qidx", 0)
+    tail = ":{}".format(pending["req"]) if pending.get("req") else ""
     rows = []
     for i, label in enumerate(opts):
         mark = "✅" if i in selected else "▫️"
         rows.append([{"text": "{} {}. {}".format(mark, i + 1, str(label)[:48]),
-                      "callback_data": "auqm:{}:{}:{}".format(tkey, qidx, i)}])
-    rows.append([{"text": "✅ Done", "callback_data": "auqd:{}:{}".format(tkey, qidx)}])
+                      "callback_data": "auqm:{}:{}:{}{}".format(tkey, qidx, i, tail)}])
+    rows.append([{"text": "✅ Done",
+                  "callback_data": "auqd:{}:{}{}".format(tkey, qidx, tail)}])
     return {"inline_keyboard": rows}
 
 
@@ -1276,6 +1278,34 @@ def _pid_alive(pid):
         return True  # exists, owned by another user (same-user here; defensive)
 
 
+def live_pending(path):
+    """The perm-/auq-pending record (or perm-wait-<req> file) at path while its
+    waiter (the hook or the AUQ MCP server, whose pid it records) is running, else
+    None. A record without a pid counts as live."""
+    try:
+        rec = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    pid = rec.get("pid")
+    if pid is not None and not _pid_alive(pid):
+        return None
+    return rec
+
+
+def tap_is_current(pending, req, qidx=None):
+    """Does a tap carrying req (and qidx, for AUQ) still match the pending record?
+    A tap without a req is matched on the pending record alone."""
+    if pending is None:
+        return False
+    if req is not None and pending.get("req") not in (None, req):
+        return False
+    if qidx is not None and pending.get("qidx") not in (None, qidx):
+        return False
+    return True
+
+
 def prune_orphaned_registry():
     """Delete registry entries whose claude_pid is dead — orphaned by a reboot or
     a crash that killed the session without deregistering. A lingering dead-pid
@@ -1410,7 +1440,7 @@ def handle_wedge(reg, tkey, chat_id, dwell_s):
     thread_id = reg.get("thread_id")
     if not cpid or thread_id is None:
         return
-    if (INBOX_ROOT / tkey / "perm-pending.json").exists():
+    if live_pending(INBOX_ROOT / tkey / "perm-pending.json") is not None:
         _wedge_state.pop(tkey, None)
         return
     backend = backend_for(reg)
@@ -1631,11 +1661,11 @@ def handle_hung_tool(reg, tkey, chat_id, dwell_s):
         return
     # A pending permission (perm-pending.json) or AskUserQuestion (auq-pending.json)
     # is a SUPPORTED outstanding tool call blocking on the owner — not a hang. The
-    # AUQ MCP's own timeout (~1700s) far exceeds the hung-tool dwell (300s), so
-    # without this skip an undrained inbox would Esc-cancel the owner's own question
-    # ~23m early.
+    # AUQ MCP waits far longer than the hung-tool dwell (300s), so without this
+    # skip an undrained inbox would Esc-cancel the owner's own question.
     sess_dir = INBOX_ROOT / tkey
-    if (sess_dir / "perm-pending.json").exists() or (sess_dir / "auq-pending.json").exists():
+    if (live_pending(sess_dir / "perm-pending.json") is not None
+            or live_pending(sess_dir / "auq-pending.json") is not None):
         _hung_tool_state.pop(tkey, None)
         return
     backend = backend_for(reg)
@@ -1826,13 +1856,20 @@ PERM_DENY = {"n", "no", "deny", "denied", "reject", "stop", "nope"}
 PERM_ALWAYS = {"always", "always-allow", "alwaysallow"}
 
 
-def write_perm_answer(session_dir, decision, note=None):
-    """Hand the hook its decision (and whether a note was sent)."""
+def write_perm_answer(session_dir, decision, note=None, req=None, per_request=False):
+    """Hand the hook its decision (and whether a note was sent). req names the
+    request it answers, so a concurrent waiter leaves it alone. A tap answers into
+    perm-answer-<req>.json (per_request), so taps on two live requests can't
+    overwrite each other; typed replies use perm-answer.json."""
     try:
         rec = {"decision": decision, "ts": now_iso()}
         if note:
             rec["note"] = note
-        (session_dir / "perm-answer.json").write_text(json.dumps(rec))
+        if req:
+            rec["req"] = req
+        name = ("perm-answer-{}.json".format(req) if per_request and req
+                else "perm-answer.json")
+        (session_dir / name).write_text(json.dumps(rec))
         return True
     except OSError as e:
         log("ERROR perm-answer write: {}".format(e))
@@ -2371,11 +2408,12 @@ def handle_message(msg, state):
     # bare number to that option, free text to an "Other" answer, and "1 3" to
     # multiple. Only plain text (no image) is treated as an answer; images and the
     # no-pending case fall through to normal routing.
-    auq_pending = inbox.parent / "auq-pending.json"
-    if text and not image_file_id and auq_pending.exists():
+    auq_pend = live_pending(inbox.parent / "auq-pending.json")
+    if text and not image_file_id and auq_pend is not None:
         try:
             (inbox.parent / "auq-answer.json").write_text(json.dumps({
-                "text": text, "ts": now_iso()}))
+                "text": text, "req": auq_pend.get("req"),
+                "qidx": auq_pend.get("qidx"), "ts": now_iso()}))
             react_eyes(chat_id, message_id)
             record_msg_thread(message_id, tkey)
             log("routed AUQ typed-reply -> topic {} ({})".format(tkey, reg.get("cwd")))
@@ -2386,18 +2424,15 @@ def handle_message(msg, state):
     # A permission round-trip in progress for this topic? A typed reply is the
     # DECISION (not a task): route it to perm-answer.json the hook polls. The
     # owner's free-text rides the trusted inbox; the bare verb rides the answer.
-    perm_pending = inbox.parent / "perm-pending.json"
-    if text and not image_file_id and perm_pending.exists():
+    pend = live_pending(inbox.parent / "perm-pending.json")
+    if text and not image_file_id and pend is not None:
         session_dir = inbox.parent
-        try:
-            pend = json.loads(perm_pending.read_text())
-        except (OSError, ValueError):
-            pend = {}
+        preq = pend.get("req")
         armed = pend.get("armed") or None
         if armed and armed.get("decision"):
             # Second step of an ✍️ button: this whole line is the note/redirect.
             inject_inbox_note(reg, text, from_id, username)
-            write_perm_answer(session_dir, armed["decision"], note=text)
+            write_perm_answer(session_dir, armed["decision"], note=text, req=preq)
             react_eyes(chat_id, message_id)
             record_msg_thread(message_id, tkey)
             # Nudge a drain so the session reads the note right after the tool
@@ -2411,7 +2446,7 @@ def handle_message(msg, state):
         head = bits[0].strip().lower()
         rest = bits[1].strip() if len(bits) > 1 else ""
         if head in PERM_ALWAYS:
-            write_perm_answer(session_dir, "always")
+            write_perm_answer(session_dir, "always", req=preq)
             react_eyes(chat_id, message_id)
             record_msg_thread(message_id, tkey)
             return
@@ -2419,7 +2454,7 @@ def handle_message(msg, state):
             decision = "allow" if head in PERM_APPROVE else "deny"
             if rest:
                 inject_inbox_note(reg, rest, from_id, username)
-            write_perm_answer(session_dir, decision, note=rest or None)
+            write_perm_answer(session_dir, decision, note=rest or None, req=preq)
             react_eyes(chat_id, message_id)
             record_msg_thread(message_id, tkey)
             if rest:
@@ -2529,6 +2564,11 @@ def handle_callback(cq, state):
                                    place (no answer written yet).
       auqd:<thread>:<qidx>         multi-select Done -> write the selected list to
                                    auq-answer.json.
+
+    Each may end in :<req>, the id of the request the keyboard was posted for. A
+    tap on a request that is no longer pending (answered, timed out, cancelled, or
+    replaced by a newer one) gets a "no longer pending" toast and its buttons
+    removed; nothing is written.
     """
     cq_id = cq.get("id")
     frm = cq.get("from", {}) or {}
@@ -2553,22 +2593,45 @@ def handle_callback(cq, state):
             return None, None
         return reg, Path(reg["inbox_path"]).parent
 
+    def expired():
+        answer_callback(cq_id, "This request is no longer pending")
+        clear_buttons(chat_id, message_id)
+
+    def int_or_none(v):
+        try:
+            return int(v)
+        except ValueError:
+            return None
+
     # --- permission decision -> perm-answer.json the in-session hook polls ---
-    if kind == "perm" and len(parts) == 3:
+    if kind == "perm" and len(parts) in (3, 4):
         pkind, tkey = parts[1], parts[2]
+        req = parts[3] if len(parts) == 4 else None
         reg, session_dir = resolve(tkey)
         if reg is None:
             answer_callback(cq_id, "Session is gone")
             clear_buttons(chat_id, message_id)
             return
+        pending_file = session_dir / "perm-pending.json"
+        pend = live_pending(pending_file)
+        current = tap_is_current(pend, req)
+        # A parallel request may own perm-pending.json while this one still waits.
+        waiting = req is not None and live_pending(
+            session_dir / "perm-wait-{}.json".format(req)) is not None
+        if not current and not waiting:
+            expired()
+            log("callback perm:{} for a request no longer pending -> topic {}".format(
+                pkind, tkey))
+            return
+        if current:
+            req = pend.get("req") or req
+        if pkind in ("ym", "nm") and not current:
+            # The note would be read against the other request's pending record.
+            answer_callback(cq_id, "Answer the newer request first, or tap Approve / Deny")
+            return
         if pkind in ("ym", "nm"):
             # Arm: the NEXT typed message becomes the note/redirect; don't decide yet.
             decision = "allow" if pkind == "ym" else "deny"
-            pending_file = session_dir / "perm-pending.json"
-            try:
-                pend = json.loads(pending_file.read_text())
-            except (OSError, ValueError):
-                pend = {}
             pend["armed"] = {"decision": decision}
             try:
                 pending_file.write_text(json.dumps(pend))
@@ -2590,7 +2653,7 @@ def handle_callback(cq, state):
         if decision is None:
             answer_callback(cq_id)
             return
-        if not write_perm_answer(session_dir, decision):
+        if not write_perm_answer(session_dir, decision, req=req, per_request=True):
             answer_callback(cq_id, "Error")
             return
         answer_callback(cq_id, {"allow": "Approved ✅", "always": "Always allowed ✅",
@@ -2600,8 +2663,9 @@ def handle_callback(cq, state):
         return
 
     # --- single-select AUQ tap -> answer file ---
-    if kind == "auq" and len(parts) == 4:
+    if kind == "auq" and len(parts) in (4, 5):
         tkey, qidx_s, oidx_s = parts[1], parts[2], parts[3]
+        req = parts[4] if len(parts) == 5 else None
         try:
             oidx = int(oidx_s)
         except ValueError:
@@ -2612,10 +2676,16 @@ def handle_callback(cq, state):
             answer_callback(cq_id, "Session is gone")
             clear_buttons(chat_id, message_id)
             return
+        qidx = int_or_none(qidx_s)
+        pend = live_pending(session_dir / "auq-pending.json")
+        if not tap_is_current(pend, req, qidx):
+            expired()
+            log("callback auq for a question no longer pending -> topic {}".format(tkey))
+            return
         try:
             session_dir.mkdir(parents=True, exist_ok=True)
             (session_dir / "auq-answer.json").write_text(json.dumps({
-                "oidx": oidx, "qidx": int(qidx_s) if qidx_s.isdigit() else None,
+                "oidx": oidx, "qidx": qidx, "req": pend.get("req") or req,
                 "ts": now_iso()}))
         except OSError as e:
             log("ERROR callback write: {}".format(e))
@@ -2627,8 +2697,9 @@ def handle_callback(cq, state):
         return
 
     # --- multi-select toggle -> flip in pending, re-render keyboard ---
-    if kind == "auqm" and len(parts) == 4:
-        tkey, _qidx_s, oidx_s = parts[1], parts[2], parts[3]
+    if kind == "auqm" and len(parts) in (4, 5):
+        tkey, qidx_s, oidx_s = parts[1], parts[2], parts[3]
+        req = parts[4] if len(parts) == 5 else None
         try:
             oidx = int(oidx_s)
         except ValueError:
@@ -2640,11 +2711,9 @@ def handle_callback(cq, state):
             clear_buttons(chat_id, message_id)
             return
         pending_file = session_dir / "auq-pending.json"
-        try:
-            pending = json.loads(pending_file.read_text())
-        except (OSError, ValueError):
-            answer_callback(cq_id, "Question expired")
-            clear_buttons(chat_id, message_id)
+        pending = live_pending(pending_file)
+        if not tap_is_current(pending, req, int_or_none(qidx_s)):
+            expired()
             return
         opts = pending.get("options") or []
         selected = [s for s in (pending.get("selected") or []) if isinstance(s, int)]
@@ -2665,25 +2734,23 @@ def handle_callback(cq, state):
         return
 
     # --- multi-select Done -> write the selected list ---
-    if kind == "auqd" and len(parts) == 3:
-        tkey = parts[1]
+    if kind == "auqd" and len(parts) in (3, 4):
+        tkey, qidx_s = parts[1], parts[2]
+        req = parts[3] if len(parts) == 4 else None
         reg, session_dir = resolve(tkey)
         if reg is None:
             answer_callback(cq_id, "Session is gone")
             clear_buttons(chat_id, message_id)
             return
-        pending_file = session_dir / "auq-pending.json"
-        try:
-            pending = json.loads(pending_file.read_text())
-        except (OSError, ValueError):
-            answer_callback(cq_id, "Question expired")
-            clear_buttons(chat_id, message_id)
+        pending = live_pending(session_dir / "auq-pending.json")
+        if not tap_is_current(pending, req, int_or_none(qidx_s)):
+            expired()
             return
         selected = [s for s in (pending.get("selected") or []) if isinstance(s, int)]
         try:
             (session_dir / "auq-answer.json").write_text(json.dumps({
                 "selected": selected, "qidx": pending.get("qidx"),
-                "ts": now_iso()}))
+                "req": pending.get("req") or req, "ts": now_iso()}))
         except OSError as e:
             log("ERROR callback write: {}".format(e))
             answer_callback(cq_id, "Error")

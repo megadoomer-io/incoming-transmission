@@ -33,26 +33,38 @@
 #     a response file  <session_dir>/auq-answer.json , which we poll for here.
 #
 # No-auto-pick: on timeout we return a structured "no answer" result (never a
-# fabricated choice) so the model can re-ask or stop.
+# fabricated choice) so the model can re-ask or stop. How long we wait depends on
+# the session kind (bridge_resolve.wait_timeout; README "Wait policy"): finite in
+# a /new spawn or worker, otherwise until answered or cancelled. The attended
+# backstop sits just under the per-server "timeout" in telegram-auq-mcp.json.
 #
 # The session is resolved by the shared pane-keyed resolver (TMUX_PANE /
 # TELEGRAM_BRIDGE_THREAD_ID are inherited from the spawned `claude`; cwd is the
 # migration fallback). Token comes from TELEGRAM_BRIDGE_BOT_TOKEN (spawn-injected).
 
+import asyncio
 import json
 import os
 import re
+import secrets
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 import bridge_resolve  # shared pane-keyed resolver (pane option -> spawn env)
 
-WAIT_TIMEOUT_S = 1700
+UNATTENDED_WAIT_DEFAULT_S = 1700
 POLL_INTERVAL_S = 2
+# Progress keeps an idle tool call alive when Claude Code sent a progressToken.
+PROGRESS_INTERVAL_S = 60
+# Without progress, Claude Code drops a quiet stdio call after its idle timeout
+# (CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT, ms; 30 min by default, 0 = never). A wait
+# that outlived it would keep capturing typed replies for a call nobody awaits.
+IDLE_TIMEOUT_DEFAULT_S = 30 * 60
+IDLE_MARGIN_S = 60
 
 STATE_DIR = Path(os.environ.get(
     "TELEGRAM_BRIDGE_STATE_DIR",
@@ -61,6 +73,11 @@ REGISTRY_DIR = STATE_DIR / "registry"
 STATE_FILE = STATE_DIR / "state.json"
 
 mcp = FastMCP("telegram")
+
+# The request id of the newest AskUserQuestion call in this server. Only one
+# question can be on screen at a time, so a newer call ends any older wait (one
+# that Claude Code stopped awaiting without cancelling it).
+_latest = {"req": None}
 
 
 def _find_topic():
@@ -134,7 +151,9 @@ def _render(q, idx, total):
     return "\n".join(lines)
 
 
-def _keyboard(q, thread_id, qidx):
+def _keyboard(q, thread_id, qidx, req):
+    """Option buttons. callback_data ends in :<req> so the router can refuse a tap
+    on a question that is no longer pending."""
     options = q.get("options", []) or []
     multi = bool(q.get("multiSelect"))
     rows = []
@@ -144,15 +163,15 @@ def _keyboard(q, thread_id, qidx):
             # Toggle button: starts unchecked. Each tap flips the mark; the router
             # re-renders this keyboard in place (callback auqm:<thread>:<qidx>:<oidx>).
             rows.append([{"text": "▫️ {}. {}".format(i + 1, _clip(label, 48)),
-                          "callback_data": "auqm:{}:{}:{}".format(thread_id, qidx, i)}])
+                          "callback_data": "auqm:{}:{}:{}:{}".format(thread_id, qidx, i, req)}])
         else:
             rows.append([{"text": "{}. {}".format(i + 1, _clip(label, 50)),
-                          "callback_data": "auq:{}:{}:{}".format(thread_id, qidx, i)}])
+                          "callback_data": "auq:{}:{}:{}:{}".format(thread_id, qidx, i, req)}])
     if not rows:
         return None
     if multi:
         rows.append([{"text": "✅ Done",
-                      "callback_data": "auqd:{}:{}".format(thread_id, qidx)}])
+                      "callback_data": "auqd:{}:{}:{}".format(thread_id, qidx, req)}])
     return {"inline_keyboard": rows}
 
 
@@ -221,8 +240,28 @@ def _interpret(rec, options, multi):
     return ("answer", labs) if labs else ("none", None)
 
 
+def _idle_cap_s(ctx):
+    """How long a call can stay quiet before Claude Code drops it, less a margin,
+    or None when it never will (idle timeout disabled, or progress is flowing)."""
+    meta = getattr(getattr(ctx, "request_context", None), "meta", None)
+    if getattr(meta, "progressToken", None) is not None:
+        return None
+    ms = bridge_resolve.env_seconds(os.environ, "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")
+    if ms is not None and ms <= 0:
+        return None
+    idle = ms / 1000.0 if ms is not None else IDLE_TIMEOUT_DEFAULT_S
+    return max(idle - IDLE_MARGIN_S, idle / 2)
+
+
+def _read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 @mcp.tool()
-def AskUserQuestion(questions: list[dict[str, Any]]) -> dict[str, Any]:
+async def AskUserQuestion(questions: list[dict[str, Any]], ctx: Context) -> dict[str, Any]:
     """Ask the user one or more multiple-choice questions over Telegram (buttons).
 
     Use this exactly like the native AskUserQuestion tool. Each entry in
@@ -248,10 +287,24 @@ def AskUserQuestion(questions: list[dict[str, Any]]) -> dict[str, Any]:
     thread_id, session_dir = topic
     answer_file = Path(session_dir) / "auq-answer.json"
     pending_file = Path(session_dir) / "auq-pending.json"
+    finite = bridge_resolve.unattended()
+    timeout_s = bridge_resolve.wait_timeout(UNATTENDED_WAIT_DEFAULT_S)
+    idle_cap = _idle_cap_s(ctx)
+    req = secrets.token_hex(4)
+    _latest["req"] = req
 
-    answers: dict[str, str] = {}
+    async def send(text, reply_markup=None):
+        await asyncio.to_thread(_send, token, chat_id, thread_id, text, reply_markup)
+
+    answers: dict[str, Any] = {}
     total = len(questions)
+    started = time.monotonic()
+    # The idle limit runs across the whole call; the answer wait is per question.
+    call_deadline = None if idle_cap is None else started + idle_cap
     for qidx, q in enumerate(questions):
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        if call_deadline is not None:
+            deadline = call_deadline if deadline is None else min(deadline, call_deadline)
         options = q.get("options", []) or []
         multi = bool(q.get("multiSelect"))
         try:
@@ -259,59 +312,83 @@ def AskUserQuestion(questions: list[dict[str, Any]]) -> dict[str, Any]:
         except FileNotFoundError:
             pass
         # Pending marker: tells the router an answer is awaited for this topic, so
-        # it (a) routes a typed reply into answer_file instead of the task inbox
-        # and (b) can re-render the multi-select toggle keyboard from the option
-        # labels + current checks. Removed below once answered or timed out.
+        # it (a) routes a typed reply into answer_file instead of the task inbox,
+        # (b) can re-render the multi-select toggle keyboard from the option
+        # labels + current checks, and (c) refuses taps on any other request.
+        pending = {
+            "qidx": qidx,
+            "thread_id": thread_id,
+            "multiSelect": multi,
+            "options": [str(o.get("label", "option {}".format(i)))
+                        for i, o in enumerate(options)],
+            "selected": [],
+            "req": req,
+            "pid": os.getpid(),
+        }
         try:
-            pending_file.write_text(json.dumps({
-                "qidx": qidx,
-                "thread_id": thread_id,
-                "multiSelect": multi,
-                "options": [str(o.get("label", "option {}".format(i)))
-                            for i, o in enumerate(options)],
-                "selected": [],
-            }))
+            pending_file.write_text(json.dumps(pending))
         except OSError:
             pass
-        _send(token, chat_id, thread_id, _render(q, qidx, total),
-              reply_markup=_keyboard(q, thread_id, qidx))
+        await send(_render(q, qidx, total), _keyboard(q, thread_id, qidx, req))
 
+        asked = time.monotonic()
         chosen = None
-        deadline = time.monotonic() + WAIT_TIMEOUT_S
-        while time.monotonic() < deadline and chosen is None:
-            time.sleep(POLL_INTERVAL_S)
-            if not answer_file.exists():
-                continue
-            try:
-                rec = json.loads(answer_file.read_text())
-            except Exception:
-                rec = {}
-            try:
-                answer_file.unlink()
-            except FileNotFoundError:
-                pass
-            kind, value = _interpret(rec, options, multi)
-            if kind == "answer":
-                chosen = value
-            elif kind == "ambiguous":
-                # Don't silently accept a partial. Re-ask and keep waiting; the
-                # toggle keyboard is still live and pending is still set.
-                _send(token, chat_id, thread_id,
-                      "🤔 Couldn't read that as a pick — {}.\nTap the buttons above, "
-                      "reply with just the numbers (e.g. \"1 3\"), or send a message "
-                      "with no numbers for a free-form answer.".format(value))
-            # else "none": keep waiting
+        superseded = False
+        next_progress = time.monotonic() + PROGRESS_INTERVAL_S
         try:
-            pending_file.unlink()          # answered or timed out: stop intercepting
-        except FileNotFoundError:
-            pass
+            while chosen is None and (deadline is None or time.monotonic() < deadline):
+                await asyncio.sleep(POLL_INTERVAL_S)
+                if _latest["req"] != req:
+                    superseded = True
+                    break
+                if time.monotonic() >= next_progress:
+                    next_progress = time.monotonic() + PROGRESS_INTERVAL_S
+                    await ctx.report_progress(time.monotonic() - started)
+                if not pending_file.exists():
+                    try:
+                        pending_file.write_text(json.dumps(pending))
+                    except OSError:
+                        pass
+                if not answer_file.exists():
+                    continue
+                rec = _read_json(answer_file)
+                if not isinstance(rec, dict):
+                    rec = {}
+                if rec.get("req") not in (None, req) or rec.get("qidx") not in (None, qidx):
+                    continue               # stale: for a question no longer pending
+                try:
+                    answer_file.unlink()
+                except FileNotFoundError:
+                    pass
+                kind, value = _interpret(rec, options, multi)
+                if kind == "answer":
+                    chosen = value
+                elif kind == "ambiguous":
+                    # Don't silently accept a partial. Re-ask and keep waiting; the
+                    # toggle keyboard is still live and pending is still set.
+                    await send(
+                        "🤔 Couldn't read that as a pick — {}.\nTap the buttons above, "
+                        "reply with just the numbers (e.g. \"1 3\"), or send a message "
+                        "with no numbers for a free-form answer.".format(value))
+                # else "none": keep waiting
+        finally:
+            # Answered, timed out, superseded or cancelled: stop intercepting,
+            # unless a newer question already owns the marker.
+            cur = _read_json(pending_file)
+            if isinstance(cur, dict) and cur.get("req") == req:
+                try:
+                    pending_file.unlink()
+                except FileNotFoundError:
+                    pass
+        if superseded:
+            return {"answers": answers, "superseded": True}
         if chosen is None:
-            _send(token, chat_id, thread_id,
-                  "⏱ No answer in {}m — not picking for you.".format(
-                      round(WAIT_TIMEOUT_S / 60)))
+            if finite:
+                await send("⏱ No answer in {}m — not picking for you.".format(
+                    round((time.monotonic() - asked) / 60)))
             return {"answers": answers, "timed_out": True}
         shown = ", ".join(chosen) if isinstance(chosen, list) else str(chosen)
-        _send(token, chat_id, thread_id, "✓ Recorded: {}".format(shown))
+        await send("✓ Recorded: {}".format(shown))
         answers[str(q.get("question", "Q{}".format(qidx + 1)))] = chosen
 
     return {"answers": answers}
