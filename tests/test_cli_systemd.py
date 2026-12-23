@@ -11,6 +11,7 @@
 
 import importlib.util
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -51,6 +52,9 @@ def env(tmp_path):
     _fake(bindir, "launchctl", 'echo "launchctl $*" >> "{}"\nexit 1\n'.format(calls))
     _fake(bindir, "tmux", "exit 0\n")
     _fake(bindir, "claude", "exit 0\n")
+    # The CLI reads state.json through `uv run python`; forward to the real uv.
+    real_uv = shutil.which("uv")
+    _fake(bindir, "uv", 'exec "{}" "$@"\n'.format(real_uv) if real_uv else "exit 1\n")
     e = {k: v for k, v in os.environ.items()
          if not k.startswith(("TELEGRAM_BRIDGE_", "XDG_"))}
     e.update(HOME=str(home), PATH="{}:{}".format(bindir, e["PATH"]),
@@ -106,7 +110,10 @@ def test_linux_start_renders_unit_and_enables(env):
     assert r.returncode == 0, r.stderr
     unit = _unit_dest(env).read_text()
     home = str(env["home"])
-    assert "ExecStart=/usr/bin/python3 {}/.telegram-bridge/telegram-router.py".format(home) in unit
+    uv = env["bin"] / "uv"
+    assert "ExecStart={} run --script --quiet {}/.telegram-bridge/telegram-router.py".format(
+        uv, home) in unit
+    assert 'Environment="TELEGRAM_BRIDGE_UV={}"'.format(uv) in unit
     assert "EnvironmentFile={}/.telegram-bridge/bridge.env".format(home) in unit
     assert 'Environment="REX_AUTOSTART=0"' in unit
     assert 'Environment="TELEGRAM_BRIDGE_SPAWN_BACKEND=rex"' in unit
@@ -276,3 +283,27 @@ def test_linux_status_reports_systemctl_failure(env):
     _fake(env["bin"], "systemctl", 'echo "Failed to connect to bus" >&2\nexit 1\n')
     r = _run(env, "status")
     assert "Status: unknown (systemctl --user failed: Failed to connect to bus)" in r.stdout
+
+
+def test_linux_start_refuses_without_uv(env):
+    _os(env, "Linux")
+    for bad in ("uv", str(env["tmp"] / "missing" / "uv")):
+        r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=bad)
+        assert r.returncode != 0 and "uv not found" in r.stderr
+    assert not _unit_dest(env).exists()
+
+
+def test_darwin_start_renders_uv_into_plist(env):
+    _os(env, "Darwin")
+    (env["home"] / ".telegram-bridge" / "com.telegram.bridge.plist").write_text(
+        (ROOT / "runtime" / "com.telegram.bridge.plist").read_text())
+    (env["home"] / "Library" / "LaunchAgents").mkdir(parents=True)
+    _fake(env["bin"], "launchctl", '[ "$1" = list ] && exit 1\nexit 0\n')
+    uv = _exe(env, "uv")
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=uv)
+    assert r.returncode == 0, r.stderr
+    plist = (env["home"] / "Library" / "LaunchAgents" / "com.telegram.bridge.plist").read_text()
+    args = "<string>{}</string>\n\t\t<string>run</string>\n\t\t<string>--script</string>".format(uv)
+    assert args in plist
+    assert "<key>TELEGRAM_BRIDGE_UV</key>\n\t\t<string>{}</string>".format(uv) in plist
+    assert "__UV__" not in plist and "/usr/bin/python3" not in plist
