@@ -111,6 +111,23 @@ poll prompt says to ack before long work; if a lock leaks anyway, release it wit
 
 No message is lost: the drained lines were already processed.
 
+## Sends fail with `self-signed certificate in certificate chain`
+
+A TLS-inspecting proxy re-signs `api.telegram.org` with a root CA that only the OS
+trust store holds. The bridge handles that through truststore (see the README's
+[TLS and the OS trust store](../README.md#tls-and-the-os-trust-store)), so this error
+means a script ran without it:
+
+- A deployed copy predates the uv shebangs, or `bridge_tls.py` is missing from
+  `~/.telegram-bridge/`. Compare against `runtime/` and re-copy.
+- Something ran a script as `python3 <script>`, which skips uv and truststore. Run it
+  by path (`~/.telegram-bridge/bridge_bind.py`) or with `uv run --script`.
+- The router plist or unit still names `/usr/bin/python3`: run
+  `telegram-bridge restart` so `start` re-renders it.
+
+Alerts that fail to send land in the spool (`alert-spool.jsonl` in the state dir)
+which the router drains.
+
 ## Tracing an unexplained bot message
 
 When a message appears in a topic as the bot and its source isn't obvious, check in

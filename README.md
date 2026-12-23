@@ -15,12 +15,13 @@ messages), not a throwaway subagent. The session keeps all its working memory.
 This is an [Invader Zim](https://en.wikipedia.org/wiki/Invader_Zim)-themed
 extraction of a personal tool, published under the **megadoomer** brand (itself a
 Zim reference — the Megadoomer is the giant mech the Tallest hand Zim). The core
-runtime is pure Python stdlib + the Telegram Bot API — no third-party packages.
-The one exception is the **optional** AskUserQuestion MCP server
-(`telegram-auq-mcp.py`), which needs the `mcp` package and runs via
-[`uv`](https://docs.astral.sh/uv/); you only need it if you spawn unattended
-sessions with `/new` and want them to ask you questions on the phone. Everything
-else — router, hooks, poll loop, wedge auto-clear — is stdlib-only.
+runtime is Python stdlib + the Telegram Bot API, run through
+[`uv`](https://docs.astral.sh/uv/). Its one shared third-party package is
+[`truststore`](https://truststore.readthedocs.io/), so HTTPS verifies against the OS
+trust store (see [TLS and the OS trust store](#tls-and-the-os-trust-store)). The
+**optional** AskUserQuestion MCP server (`telegram-auq-mcp.py`) also needs the `mcp`
+package; you only need it if you spawn unattended sessions with `/new` and want them
+to ask you questions on the phone.
 
 > ## ⚠️ Status: early release
 >
@@ -129,9 +130,10 @@ compaction handoff (PAK transfer), and the Tier-2 permission round-trip.
 ## Requirements
 
 - macOS (launchd) or Linux (a `systemd --user` unit; see [Linux](#linux-systemd---user)).
-- Python 3 (system `/usr/bin/python3` is fine).
+- [`uv`](https://docs.astral.sh/uv/). Every bridge Python script (router, hooks,
+  helpers) runs through it, and uv provides Python 3.10+ and `truststore`.
 - [Claude Code](https://claude.com/claude-code).
-- `tmux` (for `/new` spawns) and `uv` (only for the optional AskUserQuestion MCP).
+- `tmux` (for `/new` spawns).
 - Optional: Rex (the Ghostty team's multiplexer), as an alternative terminal. The
   bridge drives Rex blocks through the `rex` CLI: delivery, wedge auto-clear, `/new`
   with `TELEGRAM_BRIDGE_SPAWN_BACKEND=rex`, and `/telegram` inside a block.
@@ -180,9 +182,33 @@ On Linux, `telegram-bridge start` renders a `systemd --user` unit into
   from your shell's `PATH` and bakes them into the unit (`TELEGRAM_BRIDGE_TMUX` /
   `TELEGRAM_BRIDGE_CLAUDE` override). It refuses to start without `claude`, and
   without `tmux` unless the spawn backend is `rex`.
+- **uv.** The unit runs the router as `<uv> run --script`, with uv resolved the same
+  way (`TELEGRAM_BRIDGE_UV` overrides; otherwise `PATH`, then `~/.local/bin`,
+  `/opt/homebrew/bin` and `~/.cargo/bin`). `start` refuses to run without it.
 - Logs go to the same `~/.local/state/telegram-bridge/router.log`
   (`telegram-bridge log`); `journalctl --user -u telegram-bridge` shows unit
   start/stop events.
+
+### TLS and the OS trust store
+
+Each Python entry point is a [PEP 723](https://peps.python.org/pep-0723/) script
+(`#!/usr/bin/env -S uv run --script`) and calls `truststore.inject_into_ssl()` before
+any HTTPS request (`runtime/bridge_tls.py`); the shell helpers run their Python
+through `uv run --with truststore`. Without that, whichever Python comes first on
+`PATH` decides which CAs are trusted: python.org and uv-managed builds don't read the
+macOS keychain, so behind a TLS-inspecting proxy they fail with `self-signed
+certificate in certificate chain`. truststore uses the macOS Security framework,
+the Windows cert store, or the distro CA bundle on Linux.
+
+Hooks and helpers find uv on the `PATH` of the Claude Code session that runs them.
+The router gets an absolute path baked into its launchd plist or systemd unit at
+`telegram-bridge start`, and passes it to `telegram-spawn.sh` as
+`TELEGRAM_BRIDGE_UV`. Point that at a real binary or a shim that works from a
+non-interactive shell; re-run `telegram-bridge restart` after moving uv.
+
+The first run of each script resolves its dependencies into uv's cache, which needs
+network access to PyPI once; later runs reuse the cached environment (about 0.1s of
+startup).
 
 ## Claude Code wiring
 

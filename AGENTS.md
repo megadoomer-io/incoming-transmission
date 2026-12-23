@@ -65,7 +65,11 @@ first-time setup and templating; for an incremental change:
 - **Runtime `.py` / `.tmpl` files**: `cp` from `runtime/` to `~/.telegram-bridge/`.
   `bridge_resolve.py` must sit beside the permission hook, the AUQ MCP server and
   `telegram-alert.py`, which `import bridge_resolve` and find it because Python
-  puts the script's own directory on `sys.path` when run by absolute path.
+  puts the script's own directory on `sys.path` when run by absolute path (uv's
+  `run --script` keeps that). `bridge_tls.py` must sit beside every HTTPS entry
+  point (router, hooks, AUQ MCP, `bridge_bind.py`), which import it from their
+  `__main__` block; a missing one makes the alert hook go quiet and the permission
+  hook abstain.
   `bridge_resolve.py`, `bridge_bind.py` and the router all `import bridge_backend`,
   and `telegram-alert.py` also imports `bridge_bind`, so copy `bridge_backend.py`
   with (or before) any of them. A missing one makes the hooks and the router fail
@@ -73,7 +77,10 @@ first-time setup and templating; for an incremental change:
   sibling import, run the script by absolute path; `importlib.exec_module` doesn't
   add that directory.
 - **The router** (`telegram-router.py`) is a launchd daemon (`com.telegram.bridge`,
-  `KeepAlive`). After copying it, restart it:
+  `KeepAlive`), run as `<uv> run --script` from the plist. A change to the plist
+  or unit template (not just the `.py`) needs `telegram-bridge restart`, which
+  re-renders it; a bare `kickstart` reuses the old rendered file. After copying the
+  router, restart it:
   `launchctl kickstart -k gui/$(id -u)/com.telegram.bridge`. On Linux it is a
   `systemd --user` unit (`telegram-bridge.service`, `Restart=always`); restart it
   with `systemctl --user restart telegram-bridge`. A clean start logs
