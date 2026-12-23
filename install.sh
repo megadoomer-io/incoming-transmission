@@ -138,6 +138,8 @@ Done. Next steps (not automated — you stay in control):
      timeout 1800. Gates dangerous tool calls in every bridge session (tap-to-approve
      on your phone); see the README "Claude Code wiring" snippet.
    - (optional) AskUserQuestion MCP from $PREFIX/telegram-auq-mcp.json
+   - (optional) alert hooks -> $PREFIX/telegram-alert.py for Notification (matcher
+     "idle_prompt|elicitation_dialog") and Stop; see the README snippet.
 
 6. In any Claude Code session, run /telegram to attach it to a topic.
 

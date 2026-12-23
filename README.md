@@ -155,7 +155,7 @@ Claude Code wiring).
 
 ## Claude Code wiring
 
-`incoming-transmission` plugs into Claude Code at three points (all optional except
+`incoming-transmission` plugs into Claude Code at these points (all optional except
 the skill):
 
 1. **The `/telegram` skill** — copy `skill/telegram-bridge/` into your Claude Code
@@ -196,6 +196,26 @@ the skill):
    a fixed, allowlistable command set instead of per-call bash whose `$(...)` /
    variable expansion would dodge the allowlist and prompt you on every housekeeping
    step (especially once the session is gated).
+
+5. **Alert hooks** (phone alerts for "blocked on you" and "done") — register
+   `telegram-alert.py` for Notification and Stop in `~/.claude/settings.json`:
+   ```json
+   { "hooks": {
+       "Notification": [ { "matcher": "idle_prompt|elicitation_dialog",
+         "hooks": [ { "type": "command", "timeout": 10,
+           "command": "~/.telegram-bridge/telegram-alert.py" } ] } ],
+       "Stop": [ { "hooks": [ { "type": "command", "timeout": 10,
+           "command": "~/.telegram-bridge/telegram-alert.py" } ] } ] } }
+   ```
+   It alerts only in bridged sessions. "Blocked" fires for an idle prompt or an
+   elicitation dialog (permission prompts and AskUserQuestion are already forwarded).
+   "Done" fires when a turn ends without replying in its topic, at most once per 10
+   minutes per session. The bot token comes from this host's router config (the
+   rendered launchd plist, or `~/.telegram-bridge/bridge.env`), not the session env,
+   so keyboard-started sessions alert too. The send has a 3s timeout; on failure the
+   alert is spooled to `~/.local/state/telegram-bridge/alert-spool.jsonl`, and the
+   router sends it on its next sweep. Alerts older than 15 minutes are folded into
+   one "N alerts missed" note per topic.
 
 ## Commands
 
