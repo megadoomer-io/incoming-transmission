@@ -71,6 +71,8 @@ first-time setup and templating; for an incremental change:
   `__main__` block; a missing one makes the alert hook go quiet and the permission
   hook abstain. The hook files start with a `#!/bin/sh` launcher that calls uv
   and always exits 0 (README "Hook launcher"); keep it when editing their headers.
+  Copy each script's `.py.lock` with it, and re-run `uv lock --script <file>` after
+  changing its inline dependencies.
   `bridge_resolve.py`, `bridge_bind.py` and the router all `import bridge_backend`,
   and `telegram-alert.py` also imports `bridge_bind`, so copy `bridge_backend.py`
   with (or before) any of them. A missing one makes the hooks and the router fail
