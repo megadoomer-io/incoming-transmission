@@ -275,3 +275,15 @@ def test_rex_exec_disables_autostart(monkeypatch):
                         lambda argv, **kw: seen.append(argv) or _P())
     bridge_backend.RexBackend(rex_bin="rex").send_key(BLOCK, bridge_backend.KEY_ENTER)
     assert seen == [["rex", "--autostart=false", "send-key", "-b", BLOCK, "enter"]]
+
+
+def test_default_tmux_prefers_homebrew(monkeypatch):
+    monkeypatch.setattr(bridge_backend.os, "access", lambda p, m: p == "/opt/homebrew/bin/tmux")
+    monkeypatch.setattr(bridge_backend.shutil, "which", lambda n: "/usr/bin/tmux")
+    assert bridge_backend._default_tmux_bin() == "/opt/homebrew/bin/tmux"
+
+
+def test_default_tmux_falls_back_to_path(monkeypatch):
+    monkeypatch.setattr(bridge_backend.os, "access", lambda p, m: False)
+    monkeypatch.setattr(bridge_backend.shutil, "which", lambda n: "/usr/bin/tmux")
+    assert bridge_backend._default_tmux_bin() == "/usr/bin/tmux"

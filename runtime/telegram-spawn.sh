@@ -29,11 +29,16 @@
 #                             so it can't be inherited and hijack a live topic.
 set -euo pipefail
 
-TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-/opt/homebrew/bin/tmux}"
+# Env override, else Homebrew, else PATH (Linux).
+default_bin() {
+    if [ -x "/opt/homebrew/bin/$1" ]; then echo "/opt/homebrew/bin/$1"
+    else command -v "$1" || echo "/opt/homebrew/bin/$1"; fi
+}
+TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-$(default_bin tmux)}"
 # Spawn runs from the launchd router, outside tmux, so it always names the socket.
 # "default" is tmux's own default socket name, matching a bare `tmux`.
 TMUX_CMD=("$TMUX_BIN" -L "${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}")
-CLAUDE_BIN="${TELEGRAM_BRIDGE_CLAUDE:-/opt/homebrew/bin/claude}"
+CLAUDE_BIN="${TELEGRAM_BRIDGE_CLAUDE:-$(default_bin claude)}"
 # Rex: the CLI (launchd's PATH has none; ~/.local/bin/rex is the usual link), an
 # optional session to open blocks in, and the wrapper that loads the ~/env
 # credential layer. A `rex run` child starts from the Rex server's environment, so
@@ -283,18 +288,29 @@ except Exception:
 PY
 
 # Capture the user's REAL PATH so the spawned claude finds version-managed tools
-# (node, uv, asdf shims, bun, ~/.local/bin, ...). The daemon runs under launchd
-# with a minimal PATH, so a hardcoded list misses most of these. We source the
-# user's login shell (zsh) to reproduce their interactive PATH — and zsh's rc,
-# unlike .bashrc, does NOT run ssh-add, so this won't block on a passphrase
-# prompt. We seed homebrew first so `$(brew --prefix ...)` inside .zshrc resolves.
-# claude itself is still launched DIRECTLY (no interactive rc in its TUI); only
-# the PATH is borrowed. Falls back to a safe default if capture fails.
+# (node, uv, asdf shims, bun, ~/.local/bin, ...). The daemon runs under launchd or
+# systemd with a minimal PATH, so a hardcoded list misses most of these. We run the
+# user's shell interactively to reproduce their PATH, with stdin closed so an rc
+# that prompts (ssh-add) can't block. Homebrew and claude's own directory seed the
+# PATH so `$(brew --prefix ...)` in an rc resolves. claude itself is still launched
+# DIRECTLY (no interactive rc in its TUI); only the PATH is borrowed. A capture
+# missing claude's directory is treated as failed and falls back to a safe default.
+CLAUDE_DIR="$(dirname "$CLAUDE_BIN")"
 FALLBACK_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-USER_PATH="$(PATH="$FALLBACK_PATH" zsh -ic 'print -rn -- $PATH' 2>/dev/null || true)"
+case ":$FALLBACK_PATH:" in
+    *":$CLAUDE_DIR:"*) ;;
+    *) FALLBACK_PATH="$CLAUDE_DIR:$FALLBACK_PATH" ;;
+esac
+CAPTURE_SHELL="${SHELL:-}"
+if [ -z "$CAPTURE_SHELL" ]; then CAPTURE_SHELL="$(command -v zsh || echo /bin/sh)"; fi
+# Linux distros commonly add ~/.local/bin in ~/.profile, which only a login shell
+# reads; macOS keeps the interactive-only capture it has always used.
+CAPTURE_FLAGS=-ic
+[ "$(uname -s)" = Darwin ] || CAPTURE_FLAGS=-lic
+USER_PATH="$(PATH="$FALLBACK_PATH" "$CAPTURE_SHELL" "$CAPTURE_FLAGS" 'printf %s "$PATH"' </dev/null 2>/dev/null || true)"
 case ":$USER_PATH:" in
-    *":/opt/homebrew/bin:"*) ;;          # looks sane (has homebrew)
-    *) USER_PATH="$FALLBACK_PATH" ;;     # capture failed/garbled — fall back
+    *":$CLAUDE_DIR:"*) ;;
+    *) USER_PATH="$FALLBACK_PATH" ;;
 esac
 
 # Env injected into the spawned claude, passed via a `/usr/bin/env KEY=VAL ...`

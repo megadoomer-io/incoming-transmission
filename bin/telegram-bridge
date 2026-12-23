@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Control script for the telegram-bridge router daemon (launchd).
+# Control script for the telegram-bridge router daemon: launchd on macOS,
+# systemd --user on Linux.
 # Mirrors dotfiles-sync. Code is stowed to ~/.telegram-bridge; runtime state
 # (chat_id, offset, registry, logs) lives in ~/.local/state/telegram-bridge and
 # is never committed.
@@ -77,9 +78,10 @@ cmd_start() {
         return 1
     fi
 
-    seed_state
-    mkdir -p "$STATE_DIR"
+    # Lock check before seeding: a refused start must not leave a state.json with
+    # a null owner that a later start would keep.
     require_owner_lock || return 1
+    seed_state
 
     sed -e "s|__HOME__|$HOME|g" \
         -e "s|__STATE_DIR__|$STATE_DIR|g" \
@@ -131,7 +133,10 @@ cmd_status() {
     else
         echo "Status: stopped"
     fi
+    print_state
+}
 
+print_state() {
     if [ -f "$STATE_FILE" ]; then
         echo "State: $STATE_FILE"
         /usr/bin/python3 - "$STATE_FILE" <<'PY' 2>/dev/null || cat "$STATE_FILE"
@@ -153,6 +158,152 @@ PY
     fi
 }
 
+# --- Linux: systemd --user ---------------------------------------------------
+
+UNIT_NAME="telegram-bridge.service"
+UNIT_SOURCE="$HOME/.telegram-bridge/$UNIT_NAME"
+# Not $XDG_CONFIG_HOME: the user manager doesn't see a shell-exported one.
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_DEST="$UNIT_DIR/$UNIT_NAME"
+ENV_FILE="$HOME/.telegram-bridge/bridge.env"
+
+unit_active() {
+    systemctl --user is-active --quiet "$UNIT_NAME"
+}
+
+# Installed by start, whether or not the process is up right now (it may be
+# between Restart= attempts, or stopped by hand), so stop still cleans it up.
+unit_loaded() {
+    [ -f "$UNIT_DEST" ] || unit_active
+}
+
+# Absolute path to an executable for the unit: the env override, else PATH.
+# Empty when that isn't an absolute executable path, since the runtime rejects
+# anything else.
+resolve_bin() {
+    local override="$1" name="$2" bin
+    if [ -n "$override" ]; then bin="$override"; else bin="$(command -v "$name" || true)"; fi
+    case "$bin" in
+        /*) [ -x "$bin" ] && echo "$bin" ;;
+    esac
+    return 0
+}
+
+# The env file is the token's source of truth on Linux (the alert hook reads it
+# too). Seed it from TELEGRAM_BRIDGE_BOT_TOKEN only when absent, so a token
+# exported for another host's bot can't overwrite this host's.
+ensure_env_file() {
+    local token="${TELEGRAM_BRIDGE_BOT_TOKEN:-}"
+    if [ -f "$ENV_FILE" ]; then
+        chmod 600 "$ENV_FILE"
+        if ! grep -q '^TELEGRAM_BRIDGE_BOT_TOKEN=.' "$ENV_FILE"; then
+            echo "Error: $ENV_FILE has no TELEGRAM_BRIDGE_BOT_TOKEN= line." >&2
+            return 1
+        fi
+        if [ -n "$token" ] && ! grep -qxF "TELEGRAM_BRIDGE_BOT_TOKEN=$token" "$ENV_FILE"; then
+            echo "Note: using the token in $ENV_FILE; TELEGRAM_BRIDGE_BOT_TOKEN in this shell differs and is ignored."
+        fi
+        return 0
+    fi
+    if [ -z "$token" ]; then
+        echo "Error: no bot token. Write TELEGRAM_BRIDGE_BOT_TOKEN=<token> to $ENV_FILE" >&2
+        echo "(mode 600), or set TELEGRAM_BRIDGE_BOT_TOKEN and re-run start to seed it." >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$ENV_FILE")"
+    (umask 077 && printf 'TELEGRAM_BRIDGE_BOT_TOKEN=%s\n' "$token" > "$ENV_FILE")
+    echo "Seeded $ENV_FILE (mode 600)"
+}
+
+cmd_start_systemd() {
+    if unit_active; then
+        echo "telegram-bridge is already running"
+        return 0
+    fi
+
+    if [ ! -f "$UNIT_SOURCE" ]; then
+        echo "Error: unit template not found at $UNIT_SOURCE" >&2
+        echo "Run ./install.sh from the incoming-transmission repo first." >&2
+        return 1
+    fi
+
+    require_owner_lock || return 1
+    seed_state
+
+    local tmux_bin claude_bin backend="${TELEGRAM_BRIDGE_SPAWN_BACKEND:-tmux}"
+    claude_bin="$(resolve_bin "${TELEGRAM_BRIDGE_CLAUDE:-}" claude)"
+    if [ -z "$claude_bin" ]; then
+        echo "Error: claude not found (on PATH, or TELEGRAM_BRIDGE_CLAUDE isn't an absolute executable path)." >&2
+        return 1
+    fi
+    tmux_bin="$(resolve_bin "${TELEGRAM_BRIDGE_TMUX:-}" tmux)"
+    if [ -z "$tmux_bin" ]; then
+        if [ "$backend" = "tmux" ]; then
+            echo "Error: tmux not found (on PATH, or TELEGRAM_BRIDGE_TMUX isn't an absolute executable path); set it, or use TELEGRAM_BRIDGE_SPAWN_BACKEND=rex." >&2
+            return 1
+        fi
+        echo "WARNING: tmux not found; tmux-bound sessions won't work (spawn backend is $backend)." >&2
+    fi
+
+    ensure_env_file || return 1
+
+    mkdir -p "$UNIT_DIR"
+    sed -e "s|__HOME__|$HOME|g" \
+        -e "s|__STATE_DIR__|$STATE_DIR|g" \
+        -e "s|__TMUX_SOCKET__|${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}|g" \
+        -e "s|__TMUX_SESSION__|${TELEGRAM_BRIDGE_TMUX_SESSION:-claude}|g" \
+        -e "s|__SPAWN_BACKEND__|$backend|g" \
+        -e "s|__REX__|${TELEGRAM_BRIDGE_REX:-}|g" \
+        -e "s|__REX_SESSION__|${TELEGRAM_BRIDGE_REX_SESSION:-}|g" \
+        -e "s|__REX_WRAPPER__|${TELEGRAM_BRIDGE_REX_WRAPPER-$HOME/bin/with-env-layer}|g" \
+        -e "s|__TMUX_BIN__|$tmux_bin|g" \
+        -e "s|__CLAUDE_BIN__|$claude_bin|g" \
+        "$UNIT_SOURCE" > "$UNIT_DEST"
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now "$UNIT_NAME"
+    echo "telegram-bridge started"
+}
+
+cmd_stop_systemd() {
+    if ! unit_loaded; then
+        echo "telegram-bridge is not running"
+        return 0
+    fi
+    systemctl --user disable --now "$UNIT_NAME"
+    rm -f "$UNIT_DEST"
+    systemctl --user daemon-reload
+    echo "telegram-bridge stopped"
+}
+
+cmd_restart_systemd() {
+    cmd_stop_systemd || true
+    cmd_start_systemd
+}
+
+cmd_status_systemd() {
+    if unit_active; then
+        local pid
+        pid="$(systemctl --user show -p MainPID --value "$UNIT_NAME")"
+        echo "Status: running (PID: ${pid:--})"
+    else
+        local active sub
+        if ! active="$(systemctl --user show -p ActiveState --value "$UNIT_NAME" 2>&1)"; then
+            echo "Status: unknown (systemctl --user failed: $active)"
+            echo "  Over ssh this usually means no user bus; check 'loginctl show-user $USER -p Linger'."
+        else
+            sub="$(systemctl --user show -p SubState --value "$UNIT_NAME" 2>/dev/null || true)"
+            case "$active" in
+                inactive|failed) echo "Status: stopped ($active/${sub:-unknown})" ;;
+                *) echo "Status: $active/${sub:-unknown}" ;;
+            esac
+        fi
+    fi
+    print_state
+}
+
+# --- shared ------------------------------------------------------------------
+
 cmd_log() {
     if [ ! -f "$LOG_FILE" ]; then
         echo "No log file found at $LOG_FILE"
@@ -166,7 +317,7 @@ cmd_help() {
 Usage: telegram-bridge <command>
 
 Commands:
-  start           Start the router daemon (launchd)
+  start           Start the router daemon (launchd; systemd --user on Linux)
   stop            Stop the router daemon
   restart         Stop then start
   status          Show daemon status, owner, chat id, attached topics
@@ -178,6 +329,15 @@ Telegram username, then `telegram-bridge start` and send the bot any message
 to bootstrap (captures your user id + chat id).
 EOF
 }
+
+if [ "$(uname -s)" = "Linux" ]; then
+    case "${1:-help}" in
+        start)      cmd_start_systemd; exit ;;
+        stop)       cmd_stop_systemd; exit ;;
+        restart)    cmd_restart_systemd; exit ;;
+        status)     cmd_status_systemd; exit ;;
+    esac
+fi
 
 case "${1:-help}" in
     start)          cmd_start ;;
