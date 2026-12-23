@@ -133,11 +133,12 @@ def bind_pane(token, chat_id, pane_id, cwd, claude_pid=None, name=None,
     return tid
 
 
-def _process_table():
-    """pid -> (ppid, command basename) for every process, from one `ps` call."""
+def _process_table(timeout=10):
+    """pid -> (ppid, command basename) for every process, from one `ps` call.
+    `-e` rather than `-ax`: both macOS and procps-ng read it the same way."""
     try:
-        out = subprocess.run(["ps", "-o", "pid=,ppid=,comm=", "-ax"],
-                             capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,comm="],
+                             capture_output=True, text=True, timeout=timeout).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     table = {}
