@@ -91,6 +91,10 @@ first-time setup and templating; for an incremental change:
   with `systemctl --user restart telegram-bridge`. A clean start logs
   `telegram-router up` and `registered N bot commands` in
   `~/.local/state/telegram-bridge/router.log`.
+- **`telegram-auq-mcp.json`** is rendered from `runtime/telegram-auq-mcp.json.template`
+  by `install.sh`, not copied. After a template change (such as its per-server
+  `"timeout"`), re-run `install.sh` or edit the rendered file to match. Spawns read
+  it at launch, so running sessions keep the old one.
 - **`skill/telegram-bridge/SKILL.md`** needs no deploy when the installed skill is a
   stub that `@`-references the repo working tree; edits are live.
 

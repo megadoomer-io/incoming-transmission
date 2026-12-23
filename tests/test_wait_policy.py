@@ -110,12 +110,17 @@ def hook(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "STATE_FILE", state)
     monkeypatch.setattr(mod, "PERMISSIONS_FILE", tmp_path / "permissions.json")
     monkeypatch.setattr(mod, "SETTINGS_FILES", (tmp_path / "settings.json",))
+    (tmp_path / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+        {"hooks": [{"command": "x/telegram-permission-hook.py", "timeout": 604800}]}]}}))
     monkeypatch.setattr(mod, "POLL_INTERVAL_S", 0.05)
     monkeypatch.setattr(mod.bridge_resolve, "resolve", lambda: "77")
     monkeypatch.setattr(mod.signal, "signal", lambda *a: None)
     sent = []
-    monkeypatch.setattr(mod, "send", lambda tok, chat, thread, text, reply_markup=None:
-                        sent.append((text, reply_markup)))
+
+    def fake_send(tok, chat, thread, text, reply_markup=None):
+        sent.append((text, reply_markup))
+        return True
+    monkeypatch.setattr(mod, "send", fake_send)
     monkeypatch.setenv("TELEGRAM_BRIDGE_BOT_TOKEN", "t")
 
     def run(capsys, tool_input=None):
@@ -160,7 +165,7 @@ def test_attended_waits_and_takes_answer(hook, capsys, monkeypatch):
     _answer_when_pending(session_dir, lambda req: [{"decision": "allow", "req": req}])
     out = run(capsys)
     assert out["permissionDecision"] == "allow"
-    assert "no time limit" in _texts(sent)[0]
+    assert "wait for your answer (up to 168h)" in _texts(sent)[0]
     assert not any("timed out" in t for t in _texts(sent))
     assert not (session_dir / "perm-pending.json").exists()
 
@@ -206,19 +211,43 @@ def test_worker_is_unattended(hook, capsys, monkeypatch):
     assert run(capsys)["permissionDecision"] == "deny"
 
 
-def test_attended_backstop_denies_without_timeout_message(hook, capsys, monkeypatch):
+def test_attended_backstop_abstains_without_timeout_message(hook, capsys, monkeypatch):
     mod, session_dir, _, sent, run = hook
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0.3")
-    assert run(capsys)["permissionDecision"] == "deny"
+    assert run(capsys) is None          # Claude Code shows its own prompt
     assert not any("timed out" in t for t in _texts(sent))
     assert sorted(f.name for f in session_dir.iterdir()) == []
 
 
-def test_attended_session_gone_denies(hook, capsys, monkeypatch):
+def test_attended_session_gone_abstains(hook, capsys, monkeypatch):
     mod, session_dir, reg_file, sent, run = hook
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0")
     threading.Timer(0.2, reg_file.unlink).start()
-    assert run(capsys)["permissionDecision"] == "deny"
+    assert run(capsys) is None
+
+
+@pytest.mark.parametrize("marker", [None, "TELEGRAM_BRIDGE_SPAWNED", "CLAUDE_WORKER_KEY"])
+def test_send_failure(hook, capsys, monkeypatch, marker):
+    mod, session_dir, _, sent, run = hook
+    if marker:
+        monkeypatch.setenv(marker, "1")
+    monkeypatch.setattr(mod, "send", lambda *a, **k: False)
+    out = run(capsys)
+    if marker:
+        assert out["permissionDecision"] == "deny"
+    else:
+        assert out is None
+    assert sorted(f.name for f in session_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("marker", [None, "CLAUDE_WORKER_KEY"])
+def test_missing_chat_id(hook, capsys, monkeypatch, tmp_path, marker):
+    mod, session_dir, _, sent, run = hook
+    if marker:
+        monkeypatch.setenv(marker, "w")
+    (tmp_path / "state.json").write_text("{}")
+    out = run(capsys)
+    assert (out["permissionDecision"] == "deny") if marker else (out is None)
 
 
 def test_wait_clamped_under_registered_hook_timeout(hook, capsys, monkeypatch, tmp_path):
@@ -228,8 +257,10 @@ def test_wait_clamped_under_registered_hook_timeout(hook, capsys, monkeypatch, t
          "command": "~/.telegram-bridge/telegram-permission-hook.py"}]}]}}))
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0")
     t0 = time.monotonic()
-    assert run(capsys)["permissionDecision"] == "deny"
+    assert run(capsys) is None          # attended clamp abstains
     assert time.monotonic() - t0 < 5
+    monkeypatch.setenv("TELEGRAM_BRIDGE_SPAWNED", "1")
+    assert run(capsys)["permissionDecision"] == "deny"
 
 
 @pytest.mark.parametrize("wait,finite,limit,expect", [
@@ -602,3 +633,43 @@ def test_auq_deadline_is_per_question(auq, monkeypatch):
             json.dumps({"oidx": 0, "qidx": 1, "req": p["req"]}))
         return await task
     assert asyncio.run(go()) == {"answers": {"Pick?": "A", "Again?": "X"}}
+
+
+def test_hook_timeout_found_in_project_or_default(tmp_path, monkeypatch):
+    mod = _load("perm_hook_ut5", "telegram-permission-hook.py")
+    monkeypatch.setattr(mod, "SETTINGS_FILES", (tmp_path / "missing.json",))
+    assert mod.hook_timeout_s() == 600
+    proj = tmp_path / "repo" / ".claude"
+    proj.mkdir(parents=True)
+    (proj / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+        {"command": "x/telegram-permission-hook.py", "timeout": 90}]}]}}))
+    assert mod.hook_timeout_s(str(tmp_path / "repo")) == 90
+
+
+def test_sweep_removes_dead_waiters_only(tmp_path):
+    mod = _load("perm_hook_ut6", "telegram-permission-hook.py")
+    dead = 2 ** 22 + 12345
+    (tmp_path / "perm-wait-dead.json").write_text(json.dumps({"req": "dead", "pid": dead}))
+    (tmp_path / "perm-answer-dead.json").write_text("{}")
+    (tmp_path / "perm-answer-orphan.json").write_text("{}")
+    (tmp_path / "perm-wait-live.json").write_text(json.dumps({"req": "live", "pid": os.getpid()}))
+    (tmp_path / "perm-answer-live.json").write_text("{}")
+    mod.sweep_dead_waiters(tmp_path)
+    assert sorted(f.name for f in tmp_path.iterdir()) == [
+        "perm-answer-live.json", "perm-wait-live.json"]
+
+
+def test_stale_pending_from_dead_waiter_is_replaced(hook, capsys, monkeypatch):
+    mod, session_dir, _, sent, run = hook
+    pending = session_dir / "perm-pending.json"
+
+    def answer(req):
+        pending.write_text(json.dumps({"req": "gone", "pid": 2 ** 22 + 12345}))
+        for _ in range(100):
+            if json.loads(pending.read_text()).get("req") == req:
+                break
+            time.sleep(0.02)
+        assert json.loads(pending.read_text())["req"] == req
+        return [{"decision": "allow", "req": req}]
+    _answer_when_pending(session_dir, answer)
+    assert run(capsys)["permissionDecision"] == "allow"

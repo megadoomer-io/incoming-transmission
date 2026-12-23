@@ -228,8 +228,8 @@ uv exits 2 when it can't resolve a script's packages (no network, a cleared cach
 and Claude Code reads exit 2 from a PreToolUse hook as "block" and from a Stop hook
 as "keep going". Through the launcher the hook makes no decision instead, so Claude
 falls back to its normal permission prompt. The launcher also covers uv missing from
-`PATH`. One exception: a `/new` spawn runs in `dontAsk` mode with no prompt to fall
-back to, so there (`TELEGRAM_BRIDGE_SPAWNED` set) the permission hook denies the call
+`PATH`. One exception: a `/new` spawn or a worker has no one at the prompt to fall
+back to, so there (`TELEGRAM_BRIDGE_SPAWNED` or `CLAUDE_WORKER_KEY` set) the permission hook denies the call
 when it can't start or hits an error, rather than letting it through. The launcher forwards SIGTERM, SIGINT and
 SIGHUP to uv, so a hook Claude Code cancels doesn't linger, and it is a single brace
 group that sh reads in full before starting uv. uv reads the file again itself, so
@@ -243,21 +243,26 @@ depends on who is at the session:
 
 | Session | Wait | When nobody answers |
 |---------|------|---------------------|
-| Attended (you started it, or `/telegram`-attached it) | until answered, up to `TELEGRAM_BRIDGE_ATTENDED_WAIT_S` (default 604500s, 5 minutes under 7 days; `0` = no limit) | the hook denies with no Telegram message (the model may ask again); the AUQ MCP returns `timed_out`, also silently |
+| Attended (you started it, or `/telegram`-attached it) | until answered, up to `TELEGRAM_BRIDGE_ATTENDED_WAIT_S` (default 604500s, 5 minutes under 7 days; `0` = no limit) | the hook abstains with no Telegram message, so Claude Code shows its own prompt; the AUQ MCP returns `timed_out`, also silently |
 | Unattended: a `/new` spawn (`TELEGRAM_BRIDGE_SPAWNED`) or a worker (`CLAUDE_WORKER_KEY`) | `TELEGRAM_BRIDGE_UNATTENDED_WAIT_S`, default 1700s (permission hook, AUQ MCP) or 600s (legacy AUQ hook) | explicit deny, and a "timed out" / "no answer" message in the topic |
 
 Unattended waits stay finite because a hook that outlives its `timeout` in
 `settings.json` falls through to the normal permission flow, and a spawn's
 `dontAsk` mode with `Bash(*)` allowed would then run the call ungated. For the same
-reason the hook never abstains once it has asked: every ending is an explicit
-decision. It also reads its own `timeout` from `~/.claude/settings.json` (600s when
-unset) and finishes before it: 100s early when unattended, 300s early when
-attended. An install still on the old 1800s timeout therefore waits 1700s
-unattended and 1500s attended.
+reason, in a spawn or worker every ending of the permission hook is a deny: a
+timeout, an error, a failed send, or the session going away. In an attended session
+every ending other than your Deny tap abstains, so Claude Code falls back to its
+on-screen prompt (or, for a call your own allow rules cover, runs it as it would
+without the bridge).
 
-A wait also ends, with a deny, when the session goes away: the hook launcher or
-its parent exits, the topic's registry entry is removed, or the recorded `claude`
-process dies. An AskUserQuestion call ends when Claude Code cancels it or a newer
+The hook reads its own `timeout` from `~/.claude/settings.json` (600s when unset)
+and finishes before it: 100s early when unattended, 300s early when attended. An
+install still on the old 1800s timeout therefore waits 1700s unattended and 1500s
+attended.
+
+A wait also ends when the session goes away: the hook launcher or its parent
+exits, the topic's registry entry is removed, or the recorded `claude` process
+dies. An AskUserQuestion call ends when Claude Code cancels it or a newer
 AskUserQuestion call starts. Unless Claude Code sent a progress token or
 `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` is `0`, it also ends just before that idle
 limit (30 minutes by default), so a call Claude Code has dropped doesn't keep

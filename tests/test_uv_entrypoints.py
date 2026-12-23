@@ -123,9 +123,10 @@ SHELLS = [s for s in ("/bin/sh", "/bin/dash", "/bin/bash") if os.access(s, os.X_
 
 
 def _env(**extra):
-    """The caller's env minus bridge variables (a test run inside a bridged spawn
-    must not inherit TELEGRAM_BRIDGE_SPAWNED), plus extra."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TELEGRAM_BRIDGE_")}
+    """The caller's env minus bridge and worker variables (a test run inside a
+    bridged spawn or a worker must not inherit them), plus extra."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("TELEGRAM_BRIDGE_") and k != "CLAUDE_WORKER_KEY"}
     env.update(extra)
     return env
 
@@ -175,9 +176,11 @@ def test_hook_launcher_hands_stdin_and_args_to_python(shell, path, tmp_path):
 
 @pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
-def test_spawned_permission_hook_fails_closed(shell, path, tmp_path):
-    # A /new spawn runs dontAsk with Bash(*): abstaining would let risky Bash run.
-    r = _run_hook(shell, path, _fake_uv(tmp_path, "exit 2\n"), TELEGRAM_BRIDGE_SPAWNED="1")
+@pytest.mark.parametrize("marker", ["TELEGRAM_BRIDGE_SPAWNED", "CLAUDE_WORKER_KEY"])
+def test_spawned_permission_hook_fails_closed(shell, path, tmp_path, marker):
+    # A /new spawn or worker has no one at the prompt: abstaining would let risky
+    # Bash run under its allow rules.
+    r = _run_hook(shell, path, _fake_uv(tmp_path, "exit 2\n"), **{marker: "1"})
     assert r.returncode == 0
     if path == PERMISSION_HOOK:
         out = json.loads(r.stdout)["hookSpecificOutput"]
@@ -242,9 +245,10 @@ def test_scripts_with_dependencies_are_locked(path):
     assert locked == _requirements(path.read_text()), "stale lock: re-run uv lock --script"
 
 
-@pytest.mark.parametrize("spawned", [False, True])
-def test_permission_hook_error_fails_closed_only_in_spawns(spawned):
-    extra = {"TELEGRAM_BRIDGE_SPAWNED": "1"} if spawned else {}
+@pytest.mark.parametrize("marker", [None, "TELEGRAM_BRIDGE_SPAWNED", "CLAUDE_WORKER_KEY"])
+def test_permission_hook_error_fails_closed_only_in_spawns(marker):
+    spawned = marker is not None
+    extra = {marker: "1"} if spawned else {}
     r = subprocess.run([sys.executable, str(PERMISSION_HOOK)], input="not json",
                        capture_output=True, text=True, timeout=30,
                        env=_env(TELEGRAM_BRIDGE_BOT_TOKEN="0:test", **extra))
