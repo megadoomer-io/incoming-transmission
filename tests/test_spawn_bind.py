@@ -98,3 +98,4 @@ def test_spawn_attach_binds_programmatically(tmp_path):
     assert "has-session -t =testsess" in logtext                            # configured session
     assert "set-option -p -t %99 @telegram_thread_id 9001" in logtext     # pane stamped
     assert "TELEGRAM_BRIDGE_THREAD_ID=9001" in logtext                    # race-free env binding
+    assert "TELEGRAM_BRIDGE_UV=/" in logtext                              # hooks find uv

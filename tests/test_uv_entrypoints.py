@@ -10,6 +10,7 @@
 # up whatever interpreter is first on PATH, and a python.org or uv-managed one
 # rejects a TLS-inspecting proxy's certificate.
 
+import os
 import re
 import sys
 import types
@@ -36,6 +37,7 @@ def _metadata(text):
 def test_entry_point_runs_through_uv(path):
     text = path.read_text()
     assert text.startswith(UV_SHEBANG)
+    assert os.access(path, os.X_OK), "run by path; needs the exec bit"
     # truststore needs 3.10+.
     assert re.search(r'requires-python = ">=3\.1\d"', _metadata(text))
 

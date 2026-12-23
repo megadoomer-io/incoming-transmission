@@ -31,24 +31,38 @@ resolve_bin() {
 }
 
 # uv runs every bridge Python entry point. The daemon gets an absolute path
-# because launchd and systemd start it with a minimal PATH.
+# because launchd and systemd start it with a minimal PATH. An asdf shim needs
+# `asdf` on PATH, which the daemon lacks, so a shim found on PATH is resolved to
+# the binary it runs.
 uv_bin() {
-    local bin c
+    local bin c real
     bin="$(resolve_bin "${TELEGRAM_BRIDGE_UV:-}" uv)"
     if [ -z "$bin" ] && [ -z "${TELEGRAM_BRIDGE_UV:-}" ]; then
         for c in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv "$HOME/.cargo/bin/uv"; do
             [ -x "$c" ] && { bin="$c"; break; }
         done
     fi
+    if [ -z "${TELEGRAM_BRIDGE_UV:-}" ] && [[ "$bin" == */shims/uv ]] && command -v asdf >/dev/null; then
+        real="$(asdf which uv 2>/dev/null || true)"
+        [ -n "$real" ] && [ -x "$real" ] && bin="$real"
+    fi
     echo "$bin"
 }
 
 require_uv() {
     UV_BIN="$(uv_bin)"
-    [ -n "$UV_BIN" ] && return 0
-    echo "Error: uv not found (on PATH, or TELEGRAM_BRIDGE_UV isn't an absolute executable path)." >&2
-    echo "Install it from https://docs.astral.sh/uv/ ; the router and hooks run through it." >&2
-    return 1
+    if [ -z "$UV_BIN" ]; then
+        echo "Error: uv not found (on PATH, or TELEGRAM_BRIDGE_UV isn't an absolute executable path)." >&2
+        echo "Install it from https://docs.astral.sh/uv/ ; the router and hooks run through it." >&2
+        return 1
+    fi
+    # The daemon's PATH is minimal; a uv that only works from a login shell would
+    # crash-loop the router.
+    if ! env -i HOME="$HOME" PATH=/usr/bin:/bin "$UV_BIN" --version >/dev/null 2>&1; then
+        echo "Error: $UV_BIN doesn't run with a minimal PATH (an asdf or other shim?)." >&2
+        echo "Set TELEGRAM_BRIDGE_UV to the uv binary itself." >&2
+        return 1
+    fi
 }
 
 py() {

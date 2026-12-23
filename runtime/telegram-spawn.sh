@@ -39,10 +39,12 @@ TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-$(default_bin tmux)}"
 # "default" is tmux's own default socket name, matching a bare `tmux`.
 TMUX_CMD=("$TMUX_BIN" -L "${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}")
 CLAUDE_BIN="${TELEGRAM_BRIDGE_CLAUDE:-$(default_bin claude)}"
-# Every Python helper below runs through uv. truststore makes the Bot API calls
-# verify against the OS trust store, which TLS-inspecting proxies rely on.
+# Every Python helper below runs through uv. The Bot API calls use py_tls, whose
+# truststore verifies against the OS trust store (TLS-inspecting proxies rely on
+# it); local JSON work uses py, which needs no package resolution.
 UV_BIN="${TELEGRAM_BRIDGE_UV:-$(default_bin uv)}"
-py() { "$UV_BIN" run --quiet --no-project --python '>=3.10' --with 'truststore>=0.10' python "$@"; }
+py() { "$UV_BIN" run --quiet --no-project python "$@"; }
+py_tls() { "$UV_BIN" run --quiet --no-project --python '>=3.10' --with 'truststore>=0.10' python "$@"; }
 # Rex: the CLI (launchd's PATH has none; ~/.local/bin/rex is the usual link), an
 # optional session to open blocks in, and the wrapper that loads the ~/env
 # credential layer. A `rex run` child starts from the Rex server's environment, so
@@ -165,7 +167,7 @@ else
     topic_name="$(basename "$dir")@${branch}"
     # createForumTopic with a small retry — a silent failure here would otherwise
     # leave a topicless session, so on total failure we abort the spawn instead.
-    THREAD_ID="$(py - "$CHAT_ID" "$topic_name" <<'PY'
+    THREAD_ID="$(py_tls - "$CHAT_ID" "$topic_name" <<'PY'
 import json, os, sys, time, urllib.request
 import truststore
 truststore.inject_into_ssl()
@@ -301,7 +303,10 @@ PY
 # PATH so `$(brew --prefix ...)` in an rc resolves. claude itself is still launched
 # DIRECTLY (no interactive rc in its TUI); only the PATH is borrowed. A capture
 # missing claude's directory is treated as failed and falls back to a safe default.
+# uv's directory is appended either way: the session's hooks and telegram-send.sh
+# run through it.
 CLAUDE_DIR="$(dirname "$CLAUDE_BIN")"
+UV_DIR="$(dirname "$UV_BIN")"
 FALLBACK_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 case ":$FALLBACK_PATH:" in
     *":$CLAUDE_DIR:"*) ;;
@@ -317,6 +322,10 @@ USER_PATH="$(PATH="$FALLBACK_PATH" "$CAPTURE_SHELL" "$CAPTURE_FLAGS" 'printf %s 
 case ":$USER_PATH:" in
     *":$CLAUDE_DIR:"*) ;;
     *) USER_PATH="$FALLBACK_PATH" ;;
+esac
+case ":$USER_PATH:" in
+    *":$UV_DIR:"*) ;;
+    *) USER_PATH="$USER_PATH:$UV_DIR" ;;
 esac
 
 # Env injected into the spawned claude, passed via a `/usr/bin/env KEY=VAL ...`
@@ -355,6 +364,7 @@ ENV_WRAP=(
     # before the pane option is observable. The pane option (stamped below) is the
     # durable record; this env var closes the spawn-startup race.
     "TELEGRAM_BRIDGE_THREAD_ID=$THREAD_ID"
+    "TELEGRAM_BRIDGE_UV=$UV_BIN"
     "HOME=$HOME"
 )
 
@@ -453,7 +463,7 @@ if [ "$rc" -ne 0 ]; then
     # Creation failed. Close the topic WE just created (not a rollover reuse) so a
     # failed spawn doesn't leak an orphan topic.
     if [ -z "$ATTACH_THREAD" ] && [ -n "$CHAT_ID" ]; then
-        py - "$CHAT_ID" "$THREAD_ID" <<'PY' || true
+        py_tls - "$CHAT_ID" "$THREAD_ID" <<'PY' || true
 import json, os, sys, urllib.request
 import truststore
 truststore.inject_into_ssl()

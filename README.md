@@ -203,12 +203,16 @@ the Windows cert store, or the distro CA bundle on Linux.
 Hooks and helpers find uv on the `PATH` of the Claude Code session that runs them.
 The router gets an absolute path baked into its launchd plist or systemd unit at
 `telegram-bridge start`, and passes it to `telegram-spawn.sh` as
-`TELEGRAM_BRIDGE_UV`. Point that at a real binary or a shim that works from a
-non-interactive shell; re-run `telegram-bridge restart` after moving uv.
+`TELEGRAM_BRIDGE_UV`; spawned sessions get uv's directory on their `PATH` and the
+same variable. `start` resolves an asdf shim to the binary behind it and refuses a
+uv that doesn't run with a minimal `PATH`. Re-run `telegram-bridge restart` after
+moving or upgrading uv.
 
-The first run of each script resolves its dependencies into uv's cache, which needs
-network access to PyPI once; later runs reuse the cached environment (about 0.1s of
-startup).
+Each script's dependencies live in uv's cache. `install.sh` builds those
+environments up front, because a hook that has to resolve packages and can't
+(no network, or a cache cleared with `uv cache clean`) makes uv exit 2, which
+Claude Code treats as a block from a PreToolUse hook. Re-run `install.sh` after
+clearing uv's cache. A warm run adds about 0.1s of startup per hook call.
 
 ## Claude Code wiring
 

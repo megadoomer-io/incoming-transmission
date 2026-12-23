@@ -65,6 +65,19 @@ for s in "$PREFIX"/*.sh "$PREFIX"/*.py; do
 done
 echo "chmod +x runtime scripts in $PREFIX"
 
+# 1c. Pre-build each script's uv environment so a hook never has to resolve
+#     packages on its first run: a resolve that fails (no network, cold cache)
+#     makes uv exit 2, which Claude Code reads as "block" from a PreToolUse hook.
+if [ -x "$UV_BIN" ]; then
+    for s in "$PREFIX"/*.py; do
+        grep -q '^# /// script' "$s" || continue
+        "$UV_BIN" sync --quiet --script "$s" || echo "WARNING: uv couldn't prepare $s" >&2
+    done
+    "$UV_BIN" run --quiet --no-project --python '>=3.10' --with 'truststore>=0.10' python -c pass \
+        || echo "WARNING: uv couldn't prepare the shell helpers' truststore environment" >&2
+    echo "prepared uv script environments"
+fi
+
 # 2. Render the MCP config from its template (path + uv binary are absolute).
 sed -e "s|__HOME__|$HOME|g" -e "s|__UV__|$UV_BIN|g" \
     "$REPO_DIR/runtime/telegram-auq-mcp.json.template" \

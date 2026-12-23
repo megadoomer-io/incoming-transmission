@@ -307,3 +307,28 @@ def test_darwin_start_renders_uv_into_plist(env):
     assert args in plist
     assert "<key>TELEGRAM_BRIDGE_UV</key>\n\t\t<string>{}</string>".format(uv) in plist
     assert "__UV__" not in plist and "/usr/bin/python3" not in plist
+
+
+def test_start_refuses_uv_that_needs_a_login_path(env):
+    # An asdf-style shim that only works with its manager on PATH.
+    _os(env, "Linux")
+    shim = env["tmp"] / "shims"
+    shim.mkdir()
+    _fake(shim, "uv", 'command -v asdf >/dev/null || exit 127\nexit 0\n')
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=str(shim / "uv"))
+    assert r.returncode != 0 and "minimal PATH" in r.stderr
+    assert not _unit_dest(env).exists()
+
+
+def test_start_resolves_asdf_shim_to_real_uv(env):
+    _os(env, "Linux")
+    shims = env["tmp"] / "asdf" / "shims"
+    shims.mkdir(parents=True)
+    _fake(shims, "uv", "exit 127\n")
+    real = _exe(env, "uv")
+    _fake(env["bin"], "asdf", '[ "$1 $2" = "which uv" ] && echo "{}"\n'.format(real))
+    (env["bin"] / "uv").unlink()
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN,
+             PATH="{}:{}".format(shims, env["env"]["PATH"]))
+    assert r.returncode == 0, r.stderr
+    assert "ExecStart={} run --script".format(real) in _unit_dest(env).read_text()
