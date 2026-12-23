@@ -10,10 +10,14 @@
 # up whatever interpreter is first on PATH, and a python.org or uv-managed one
 # rejects a TLS-inspecting proxy's certificate.
 
+import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -26,13 +30,20 @@ UV_SHEBANG = "#!/usr/bin/env -S uv run --script --quiet\n"
 # Claude Code hooks start under sh so a uv failure exits 0 instead of blocking.
 HOOKS = {"telegram-permission-hook.py", "telegram-askuserquestion-hook.py",
          "telegram-alert.py", "telegram-self-register.py"}
-HOOK_LAUNCHER = (
-    '"true" \'\'\'\\\'\n'
-    '# sh runs these lines; Python sees a string.')
+LAUNCHER_OPEN = '"true" ' + "'" * 3 + "\\'\n"
+LAUNCHER_CLOSE = "    exit 0\n}\n" + "'" * 3 + "\n"
 ENTRY_POINTS = sorted(
     p for p in [*(ROOT / "runtime").glob("*.py"), *(ROOT / "hooks").glob("*.py")]
     if 'if __name__ == "__main__":' in p.read_text())
 SHELL = sorted([*(ROOT / "runtime").glob("*.sh"), ROOT / "bin" / "telegram-bridge"])
+
+
+def _launcher(path):
+    """The sh launcher block of a hook, from its opening string to the close."""
+    text = path.read_text()
+    start = text.find(LAUNCHER_OPEN)
+    end = text.find(LAUNCHER_CLOSE, start)
+    return text[start:end + len(LAUNCHER_CLOSE)] if start >= 0 and end >= 0 else ""
 
 
 def _metadata(text):
@@ -45,8 +56,9 @@ def test_entry_point_runs_through_uv(path):
     text = path.read_text()
     if path.name in HOOKS:
         assert text.startswith("#!/bin/sh\n# /// script\n")
-        assert HOOK_LAUNCHER in text
-        assert '"${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@"\nexit 0\n' in text
+        launcher = _launcher(path)
+        # One brace group ending in exit 0: sh parses it whole before uv runs.
+        assert "\n{\n" in launcher and launcher.endswith(LAUNCHER_CLOSE)
     else:
         assert text.startswith(UV_SHEBANG)
     assert os.access(path, os.X_OK), "run by path; needs the exec bit"
@@ -122,3 +134,73 @@ def test_hook_launcher_hands_stdin_and_args_to_python(path, tmp_path):
                        env=dict(os.environ, TELEGRAM_BRIDGE_UV=str(fake)), timeout=30)
     assert r.returncode == 0
     assert seen.read_text() == "run|--script|--quiet|{}|extra|STDIN".format(path)
+
+
+def test_hooks_share_one_launcher():
+    launchers = {_launcher(p) for p in HOOK_PATHS}
+    assert len(launchers) == 1 and "" not in launchers
+
+
+def _failing_uv(tmp_path):
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\nexit 2\n")
+    uv.chmod(0o755)
+    return str(uv)
+
+
+@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
+def test_spawned_permission_hook_fails_closed(path, tmp_path):
+    # A /new spawn runs dontAsk with Bash(*): abstaining would let risky Bash run.
+    r = subprocess.run([str(path)], input="{}", capture_output=True, text=True, timeout=30,
+                       env=dict(os.environ, TELEGRAM_BRIDGE_UV=_failing_uv(tmp_path),
+                                TELEGRAM_BRIDGE_SPAWNED="1"))
+    assert r.returncode == 0
+    if path.name == "telegram-permission-hook.py":
+        out = json.loads(r.stdout)["hookSpecificOutput"]
+        assert out["hookEventName"] == "PreToolUse" and out["permissionDecision"] == "deny"
+    else:
+        assert r.stdout == ""
+
+
+def test_launcher_forwards_sigterm_to_uv(tmp_path):
+    marker, ready, uv = tmp_path / "got-term", tmp_path / "ready", tmp_path / "uv"
+    uv.write_text('#!/bin/sh\ntrap \'touch "{}"; exit 143\' TERM\ntouch "{}"\n'
+                  'while :; do sleep 0.1; done\n'.format(marker, ready))
+    uv.chmod(0o755)
+    hook = next(p for p in HOOK_PATHS if p.name == "telegram-alert.py")
+    proc = subprocess.Popen([str(hook)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env=dict(os.environ, TELEGRAM_BRIDGE_UV=str(uv)))
+    for _ in range(100):
+        if ready.exists():
+            break
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+    for _ in range(40):
+        if marker.exists():
+            break
+        time.sleep(0.05)
+    assert marker.exists()
+
+
+# The AskUserQuestion MCP server starts once per session, not per tool call, and
+# its mcp dependency tree needs a network resolve to lock.
+UNLOCKED_OK = {"telegram-auq-mcp.py"}
+
+
+@pytest.mark.parametrize(
+    "path", [p for p in ENTRY_POINTS if re.search(r"dependencies = \[\s*#?\s*\"", _metadata(p.read_text()))],
+    ids=lambda p: p.name)
+def test_scripts_with_dependencies_are_locked(path):
+    # Without a lock, uv revalidates the index on runs whose HTTP cache has gone
+    # stale, so a hook stalls ~10s (then fails) whenever PyPI is unreachable.
+    if path.name in UNLOCKED_OK:
+        pytest.skip("locked separately; see UNLOCKED_OK")
+    lock = path.with_name(path.name + ".lock")
+    assert lock.exists(), "run: uv lock --script {}".format(path.relative_to(ROOT))
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv not installed")
+    r = subprocess.run([uv, "lock", "--check", "--offline", "--quiet", "--script", str(path)],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr

@@ -209,9 +209,14 @@ same variable. `start` resolves an asdf shim to the binary behind it and refuses
 uv that doesn't run with a minimal `PATH`. Re-run `telegram-bridge restart` after
 moving or upgrading uv.
 
-Each script's dependencies live in uv's cache. `install.sh` builds those
-environments up front so hooks don't resolve packages on first use; re-run it
-after clearing uv's cache. A warm run adds about 0.1s of startup per hook call.
+Each script with dependencies has a lockfile beside it (`<script>.py.lock`, from
+`uv lock --script`). Without one, uv revalidates PyPI's index whenever its HTTP
+cache entry has gone stale, so a hook would stall for about 10s, then fail, any time
+PyPI is unreachable. With the lock and a warm cache, uv runs without touching the
+network. `install.sh` builds the environments up front; re-run it after clearing
+uv's cache. A warm run adds about 0.1s of startup per hook call. After changing a
+script's inline metadata, re-run `uv lock --script <script>` (the test suite checks
+that every lock is current).
 
 ### Hook launcher
 
@@ -223,7 +228,12 @@ uv exits 2 when it can't resolve a script's packages (no network, a cleared cach
 and Claude Code reads exit 2 from a PreToolUse hook as "block" and from a Stop hook
 as "keep going". Through the launcher the hook makes no decision instead, so Claude
 falls back to its normal permission prompt. The launcher also covers uv missing from
-`PATH`. Register the hook files by path as before; nothing changes in
+`PATH`. One exception: a `/new` spawn runs in `dontAsk` mode with no prompt to fall
+back to, so there (`TELEGRAM_BRIDGE_SPAWNED` set) a failed permission hook denies the
+call rather than letting it through. The launcher forwards SIGTERM, SIGINT and
+SIGHUP to uv, so a hook Claude Code cancels doesn't linger, and it is a single brace
+group that sh reads in full before starting uv, so copying a new hook file over a
+running one is safe. Register the hook files by path as before; nothing changes in
 `settings.json`.
 
 ## Claude Code wiring

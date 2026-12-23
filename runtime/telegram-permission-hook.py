@@ -4,11 +4,23 @@
 # dependencies = ["truststore>=0.10"]
 # ///
 "true" '''\'
-# sh runs these lines; Python sees a string. Exit 0 whatever happens, so a uv
-# that can't start or resolve (exit 2 = "block" to a PreToolUse hook) never
-# stops the session. See README "Hook launcher".
-"${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@"
-exit 0
+# sh runs this block; Python sees a string. It always exits 0, so a uv that
+# can't start or resolve (exit 2 = "block" to a PreToolUse hook) never stops a
+# session. One brace group so sh parses it all before running uv. See README
+# "Hook launcher".
+{
+    "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@" 0<&0 &
+    pid=$!
+    trap 'kill -TERM "$pid" 2>/dev/null' HUP INT TERM
+    wait "$pid"; rc=$?
+    while kill -0 "$pid" 2>/dev/null; do wait "$pid"; rc=$?; done
+    # A spawned session runs dontAsk with no prompt to fall back to: fail closed.
+    if [ "$rc" -ne 0 ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}" ] \
+        && [ "${0##*/}" = telegram-permission-hook.py ]; then
+        printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook could not start (uv failed), and an unattended session has no prompt to fall back to."}}'
+    fi
+    exit 0
+}
 '''
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
