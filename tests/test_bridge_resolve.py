@@ -96,3 +96,105 @@ def test_resolve_none_when_unbound():
     # No pane option and no env binding -> not a bridge session. Crucially, a cwd
     # is irrelevant now: there is no registry/cwd consultation to fall back to.
     assert bridge_resolve.resolve(env={"PWD": "/some/repo"}, pane_option_reader=_reader({})) is None
+
+
+# --- Rex block outside tmux: $REX_BLOCK -> registry rex_block ---------------
+
+BLOCK = "block:01a29add-266e-7806-9910-1b3dd90b6f44"
+
+
+def _rex(mapping):
+    """Build a rex_block_reader stub: block id -> thread id."""
+    return lambda block: mapping.get(block, "")
+
+
+def test_rex_block_resolves_outside_tmux():
+    env = {"REX_BLOCK": BLOCK}
+    assert bridge_resolve.resolve(env=env, pane_option_reader=_reader({}),
+                                  rex_block_reader=_rex({BLOCK: "2200"})) == "2200"
+
+
+def test_rex_block_ignored_inside_tmux():
+    # tmux started inside a Rex block: every pane inherits the same $REX_BLOCK, so
+    # the pane option is the only session key and the registry is never consulted.
+    calls = []
+
+    def reader(block):
+        calls.append(block)
+        return "2200"
+
+    env = {"TMUX_PANE": "%7", "REX_BLOCK": BLOCK}
+    assert bridge_resolve.resolve(env=env, pane_option_reader=_reader({}),
+                                  rex_block_reader=reader) is None
+    assert calls == []
+
+
+def test_rex_block_unbound_falls_back_to_env():
+    env = {"REX_BLOCK": BLOCK, "TELEGRAM_BRIDGE_THREAD_ID": "2103"}
+    assert bridge_resolve.resolve(env=env, pane_option_reader=_reader({}),
+                                  rex_block_reader=_rex({})) == "2103"
+
+
+def test_rex_block_unbound_no_env_abstains():
+    env = {"REX_BLOCK": BLOCK}
+    assert bridge_resolve.resolve(env=env, pane_option_reader=_reader({}),
+                                  rex_block_reader=_rex({})) is None
+
+
+def test_rex_block_disagrees_with_env_registry_wins_and_logs():
+    env = {"REX_BLOCK": BLOCK, "TELEGRAM_BRIDGE_THREAD_ID": "999"}
+    logged = []
+    out = bridge_resolve.resolve(env=env, pane_option_reader=_reader({}),
+                                 rex_block_reader=_rex({BLOCK: "2200"}), log=logged.append)
+    assert out == "2200"
+    assert logged and "disagrees" in logged[0]
+
+
+def _write_entry(reg, tid, **fields):
+    import json
+    entry = {"thread_id": tid, "registered_at": "2026-12-22T00:00:00Z"}
+    entry.update(fields)
+    (reg / "{}.json".format(tid)).write_text(json.dumps(entry))
+
+
+def test_read_rex_block_binding_scans_registry(tmp_path):
+    _write_entry(tmp_path, 2103, pane_id="%7")
+    _write_entry(tmp_path, 2200, pane_id=None, rex_block=BLOCK)
+    (tmp_path / "junk.json").write_text("{not json")
+    (tmp_path / "2300.json.tmp").write_text("{}")
+    assert bridge_resolve.read_rex_block_binding(BLOCK, registry_dir=str(tmp_path)) == "2200"
+
+
+def test_read_rex_block_binding_newest_wins(tmp_path):
+    _write_entry(tmp_path, 2200, rex_block=BLOCK, registered_at="2026-12-21T00:00:00Z")
+    _write_entry(tmp_path, 2201, rex_block=BLOCK, registered_at="2026-12-22T09:00:00Z")
+    assert bridge_resolve.read_rex_block_binding(BLOCK, registry_dir=str(tmp_path)) == "2201"
+
+
+def test_read_rex_block_binding_no_match_or_missing_dir(tmp_path):
+    _write_entry(tmp_path, 2200, rex_block="block:other")
+    assert bridge_resolve.read_rex_block_binding(BLOCK, registry_dir=str(tmp_path)) == ""
+    assert bridge_resolve.read_rex_block_binding(
+        BLOCK, registry_dir=str(tmp_path / "absent")) == ""
+    assert bridge_resolve.read_rex_block_binding("", registry_dir=str(tmp_path)) == ""
+
+
+def test_cli_thread_id_prints_bare_id(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    reg = tmp_path / "registry"
+    reg.mkdir()
+    _write_entry(reg, 2200, rex_block=BLOCK)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("TMUX", "TMUX_PANE", "TELEGRAM_BRIDGE_THREAD_ID")}
+    env.update({"REX_BLOCK": BLOCK, "TELEGRAM_BRIDGE_STATE_DIR": str(tmp_path)})
+    script = Path(__file__).resolve().parent.parent / "runtime" / "bridge_resolve.py"
+    out = subprocess.run([sys.executable, str(script), "--thread-id"], env=env,
+                         capture_output=True, text=True, timeout=10)
+    assert out.returncode == 0 and out.stdout == "2200\n"
+    env["REX_BLOCK"] = "block:unbound"
+    out = subprocess.run([sys.executable, str(script), "--thread-id"], env=env,
+                         capture_output=True, text=True, timeout=10)
+    assert out.returncode == 0 and out.stdout == ""

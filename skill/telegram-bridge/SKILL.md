@@ -1,7 +1,7 @@
 ---
 name: telegram-bridge
 description: Open a Telegram forum topic bound to this Claude session — messages typed there route to this live session, which replies in-topic with full context.
-version: 1.11.1
+version: 1.12.0
 ---
 
 # /telegram
@@ -85,12 +85,11 @@ you're already bound; only self-bind as a legacy fallback.
 
 ```bash
 CHAT_ID=$(python3 -c "import json;print(json.load(open('$HOME/.local/state/telegram-bridge/state.json'))['chat_id'])")
-# Already bound? Prefer the pane option (authoritative; set for spawns AND adopts),
-# then the TELEGRAM_BRIDGE_THREAD_ID env var (set by the spawn before the pane option
-# is observable).
-THREAD_ID=""
-[ -n "${TMUX_PANE:-}" ] && THREAD_ID="$(tmux display-message -p -t "$TMUX_PANE" '#{@telegram_thread_id}' 2>/dev/null || true)"
-[ -n "$THREAD_ID" ] || THREAD_ID="${TELEGRAM_BRIDGE_THREAD_ID:-}"
+# Already bound? The shared resolver checks the pane option (authoritative; set for
+# spawns AND adopts), or in a Rex block outside tmux the registry entry for
+# $REX_BLOCK, then the TELEGRAM_BRIDGE_THREAD_ID env var (set by the spawn before the
+# pane option is observable). It prints the thread id, or nothing when unbound.
+THREAD_ID="$(python3 ~/.telegram-bridge/bridge_resolve.py --thread-id 2>/dev/null || true)"
 ```
 
 **If `THREAD_ID` is set, you are already bound** (the spawn or router did it).
@@ -103,13 +102,14 @@ INBOX="/tmp/claude-telegram/sessions/$THREAD_ID/inbox.jsonl"
 
 **If `THREAD_ID` is empty, bind this session now** — e.g. you ran `/telegram` by
 hand at the keyboard. Binding is programmatic: the shared self-bind helper creates
-the topic, stamps THIS pane's `@telegram_thread_id`, and writes the registry — the
+the topic, stamps THIS pane's `@telegram_thread_id` (in a Rex block outside tmux,
+records the block id as the registry's `rex_block` instead), and writes the registry — the
 same `bind_pane` the router's `/attach` uses, so there's no LLM-run topic creation
 or registry heredoc. It prints the new thread id to stdout:
 
 ```bash
 THREAD_ID="$(python3 ~/.telegram-bridge/bridge_bind.py)" || true
-[ -n "$THREAD_ID" ] || { echo "bind failed (not in a tmux pane, or the bridge has no chat_id yet) — use /new or /attach instead" >&2; exit 1; }
+[ -n "$THREAD_ID" ] || { echo "bind failed (not in a tmux pane or Rex block, or the bridge has no chat_id yet) — use /new or /attach instead" >&2; exit 1; }
 INBOX="/tmp/claude-telegram/sessions/$THREAD_ID/inbox.jsonl"
 ```
 
