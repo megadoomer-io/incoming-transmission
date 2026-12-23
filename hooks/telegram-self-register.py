@@ -71,6 +71,11 @@ def main() -> None:
         # join key the router's gauge backfill uses to bind a registry entry's
         # transcript — unambiguous even when sessions share a cwd. None outside tmux.
         "pane_id": os.environ.get("TMUX_PANE") or None,
+        # The Rex block's id, for a session in a Rex block outside tmux: the same
+        # join key as pane_id. Not recorded inside tmux, where every pane of a tmux
+        # server started in a Rex block inherits the same $REX_BLOCK.
+        "rex_block": (None if os.environ.get("TMUX_PANE")
+                      else os.environ.get("REX_BLOCK") or None),
         # getppid() is the launcher (uv/env), not the claude process, so it is NOT
         # a reliable liveness signal — kept only for diagnostics.
         "pid": os.getppid(),

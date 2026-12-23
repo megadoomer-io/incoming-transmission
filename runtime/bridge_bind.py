@@ -12,7 +12,8 @@
 # this WRITES it. Shared so every bind path runs the same code, off the LLM:
 #
 #   - router `/attach` adopt   -> bind_pane(<picked pane>, spawned=False) + send-keys
-#   - keyboard `/telegram`     -> this module's CLI binds $TMUX_PANE (see __main__)
+#   - keyboard `/telegram`     -> this module's CLI binds $TMUX_PANE, or outside tmux
+#                                 the Rex block $REX_BLOCK (see __main__)
 #
 # (The spawn script binds /new + rollover with its own inline equivalent, pre-window;
 #  it could be unified onto this module later.)
@@ -89,10 +90,12 @@ def stamp_pane(pane_id, thread_id, tmux_bin=TMUX_BIN):
 
 def write_registry_entry(thread_id, *, pane_id=None, claude_pid=None, cwd="",
                          inbox_path=None, spawned=False, transcript_path="",
-                         registry_dir=REGISTRY_DIR, log=None):
+                         rex_block=None, registry_dir=REGISTRY_DIR, log=None):
     """Write registry/<thread>.json atomically. transcript_path is left empty by
-    default; the router's context-loop backfill fills it (matched by pane_id).
-    Returns the entry dict, or None on error."""
+    default; the router's context-loop backfill fills it (matched by pane_id or
+    rex_block). rex_block is the Rex block id bridge_resolve matches against
+    $REX_BLOCK; it is omitted from the entry when unset. Returns the entry dict, or
+    None on error."""
     tid = int(thread_id)
     if inbox_path is None:
         inbox_path = "/tmp/claude-telegram/sessions/%d/inbox.jsonl" % tid
@@ -108,6 +111,8 @@ def write_registry_entry(thread_id, *, pane_id=None, claude_pid=None, cwd="",
         "registered_at": datetime.datetime.now(
             datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if rex_block:
+        entry["rex_block"] = rex_block
     try:
         os.makedirs(registry_dir, exist_ok=True)
         path = os.path.join(registry_dir, "%d.json" % tid)
@@ -122,11 +127,13 @@ def write_registry_entry(thread_id, *, pane_id=None, claude_pid=None, cwd="",
 
 
 def bind_pane(token, chat_id, pane_id, cwd, claude_pid=None, name=None,
-              spawned=False, tmux_bin=TMUX_BIN, registry_dir=REGISTRY_DIR, log=None):
+              spawned=False, tmux_bin=TMUX_BIN, registry_dir=REGISTRY_DIR, log=None,
+              rex_block=None):
     """The full programmatic bind: create the topic, stamp the pane, write the
     registry. Returns the thread_id (int) or None if the topic couldn't be created
     (in which case nothing is stamped or written — no half-bind). An empty pane_id
-    skips the stamp but still registers (the env-var binding can carry a spawn)."""
+    skips the stamp but still registers (the env-var binding can carry a spawn, and a
+    Rex block's binding is its registry rex_block)."""
     if name is None:
         name = os.path.basename(cwd) or "session"
     tid = create_forum_topic(token, chat_id, name, log=log)
@@ -134,12 +141,56 @@ def bind_pane(token, chat_id, pane_id, cwd, claude_pid=None, name=None,
         return None
     stamp_pane(pane_id, tid, tmux_bin=tmux_bin)
     write_registry_entry(tid, pane_id=pane_id, claude_pid=claude_pid, cwd=cwd,
-                         spawned=spawned, registry_dir=registry_dir, log=log)
+                         spawned=spawned, rex_block=rex_block,
+                         registry_dir=registry_dir, log=log)
     return tid
 
 
+def _process_table():
+    """pid -> (ppid, command basename) for every process, from one `ps` call."""
+    try:
+        out = subprocess.run(["ps", "-o", "pid=,ppid=,comm=", "-ax"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in out.splitlines():
+        toks = line.split(None, 2)
+        if len(toks) < 3:
+            continue
+        try:
+            table[int(toks[0])] = (int(toks[1]), os.path.basename(toks[2].strip()))
+        except ValueError:
+            continue
+    return table
+
+
+def find_claude_ancestor(start_pid, table=None):
+    """The nearest ancestor of start_pid (inclusive) whose command is `claude`, or
+    None. Outside tmux there is no pane pid to record, so a Rex bind stores the
+    claude process itself as claude_pid: the router's liveness checks then track
+    the session, and a dead session's topic gets reaped like a tmux one. Matches by
+    name, so the nearest `claude` wins: run from a nested `claude -p`, it finds the
+    nested one."""
+    if table is None:
+        table = _process_table()
+    pid = start_pid
+    for _ in range(64):
+        rec = table.get(pid)
+        if rec is None:
+            return None
+        ppid, comm = rec
+        if comm == "claude":
+            return pid
+        if not ppid or ppid == pid or ppid <= 1:
+            return None
+        pid = ppid
+    return None
+
+
 def _self_bind_main():
-    """CLI: bind THIS pane ($TMUX_PANE) to a fresh topic, programmatically. Prints
+    """CLI: bind THIS pane ($TMUX_PANE), or outside tmux THIS Rex block
+    ($REX_BLOCK), to a fresh topic, programmatically. Prints
     the thread_id to stdout (for the /telegram skill to capture) on success; writes
     a diagnostic to stderr and exits non-zero on failure. This is what lets a
     keyboard `/telegram` bind without the LLM running createForumTopic/registry —
@@ -148,11 +199,15 @@ def _self_bind_main():
 
     token = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN", "")
     pane = (os.environ.get("TMUX_PANE") or "").strip()
+    # $REX_BLOCK only counts outside tmux: tmux inside a Rex block hands the same
+    # value to every pane, so the pane is the session there.
+    rex_block = "" if pane else (os.environ.get("REX_BLOCK") or "").strip()
     if not token:
         sys.stderr.write("bind-self: TELEGRAM_BRIDGE_BOT_TOKEN not set\n")
         return 1
-    if not pane:
-        sys.stderr.write("bind-self: not in a tmux pane ($TMUX_PANE unset)\n")
+    if not pane and not rex_block:
+        sys.stderr.write("bind-self: not in a tmux pane or Rex block "
+                         "($TMUX_PANE and $REX_BLOCK unset)\n")
         return 1
     try:
         chat_id = json.load(open(os.path.join(STATE_DIR, "state.json")))["chat_id"]
@@ -162,13 +217,24 @@ def _self_bind_main():
 
     cwd = os.environ.get("PWD") or os.getcwd()
     # claude is in this pane; store the pane pid as claude_pid — the router resolves
-    # a pane from claude_pid by walking UP, so a pane-pid ancestor matches.
-    try:
-        pane_pid = subprocess.run(
-            [*tmux_argv(), "display-message", "-p", "-t", pane, "#{pane_pid}"],
-            capture_output=True, text=True, timeout=10).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pane_pid = ""
+    # a pane from claude_pid by walking UP, so a pane-pid ancestor matches. In a Rex
+    # block there is no pane pid; store the claude process found above us.
+    pane_pid = ""
+    if pane:
+        try:
+            pane_pid = subprocess.run(
+                [*tmux_argv(), "display-message", "-p", "-t", pane, "#{pane_pid}"],
+                capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pane_pid = ""
+    else:
+        pane_pid = str(find_claude_ancestor(os.getppid()) or "")
+        if not pane_pid:
+            # Without a pid, nothing can tell when this session ends: the resolver
+            # would keep matching the block and the router would never reap it.
+            sys.stderr.write("bind-self: no `claude` process above this one; "
+                             "can't bind a Rex block without it\n")
+            return 1
     try:
         branch = subprocess.run(
             ["git", "-C", cwd, "branch", "--show-current"],
@@ -178,7 +244,7 @@ def _self_bind_main():
     name = "%s@%s" % (os.path.basename(cwd) or "session", branch or "nogit")
 
     tid = bind_pane(token, chat_id, pane, cwd, claude_pid=pane_pid or None,
-                    name=name, spawned=False,
+                    name=name, spawned=False, rex_block=rex_block or None,
                     log=lambda m: sys.stderr.write(m + "\n"))
     if tid is None:
         sys.stderr.write("bind-self: createForumTopic failed; not bound\n")

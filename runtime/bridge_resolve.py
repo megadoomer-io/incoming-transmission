@@ -30,15 +30,23 @@
 #      servers: a non-bridge pane simply has no option → abstain. Option PRESENCE,
 #      not server identity, is the discriminator.
 #
+#   3. registry entry whose rex_block equals $REX_BLOCK: the Rex counterpart of the
+#      pane option, for a session in a Rex block with no tmux pane. Rex blocks carry
+#      no user options, so bind-self records the block id in registry/<thread>.json
+#      and this reads it back. Consulted ONLY when $TMUX_PANE is unset: tmux running
+#      inside a Rex block inherits one $REX_BLOCK into every pane, so it can't tell
+#      those panes apart.
+#
 # Precedence: when both are present they must agree; a mismatch is logged and the
-# pane option (authoritative durable record) wins. Otherwise pane option if set,
-# else env var (the spawn-race window), else None — "not a bridge session", and the
-# caller abstains. A None result is the cheap common case (every non-bridge tool
-# call in every session), so the no-match path does at most one tmux subprocess and
-# nothing else.
+# pane option (or, outside tmux, the registry's rex_block) wins. Otherwise the pane
+# option (or rex_block) if set, else env var (the spawn-race window), else None:
+# "not a bridge session", and the caller abstains. A None result is the cheap common
+# case (every non-bridge tool call in every session), so the no-match path does at
+# most one tmux subprocess, or in a Rex block a scan of the small registry dir.
 #
 # Stdlib only; resolves on /usr/bin/python3 via PATH.
 
+import json
 import os
 import subprocess
 
@@ -48,6 +56,10 @@ import subprocess
 TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX", "/opt/homebrew/bin/tmux")
 PANE_OPTION = "@telegram_thread_id"
 ENV_THREAD = "TELEGRAM_BRIDGE_THREAD_ID"
+STATE_DIR = os.environ.get(
+    "TELEGRAM_BRIDGE_STATE_DIR",
+    os.path.join(os.path.expanduser("~"), ".local", "state", "telegram-bridge"))
+REGISTRY_DIR = os.path.join(STATE_DIR, "registry")
 
 
 def read_pane_option(pane, tmux_bin=TMUX_BIN):
@@ -70,7 +82,59 @@ def read_pane_option(pane, tmux_bin=TMUX_BIN):
     return out.stdout.strip()
 
 
-def resolve_topic(env=None, pane_option_reader=read_pane_option, log=None):
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def read_rex_block_binding(block, registry_dir=None):
+    """Return the thread id (str) of the registry entry bound to Rex block `block`,
+    or "" when none matches or on any failure. A few small JSON reads; no subprocess.
+
+    Only entries whose claude_pid is alive count. A block outlives the sessions in
+    it, so an entry left by an exited session would otherwise bind the next claude
+    started in that block to a dead topic until the router reaps it. Ties go to the
+    newest registered_at."""
+    if not block:
+        return ""
+    registry_dir = REGISTRY_DIR if registry_dir is None else registry_dir
+    try:
+        names = os.listdir(registry_dir)
+    except OSError:
+        return ""
+    best_at, best = "", ""
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(registry_dir, name)) as fh:
+                entry = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(entry, dict) or entry.get("rex_block") != block:
+            continue
+        tid = entry.get("thread_id")
+        if tid is None or not _pid_alive(entry.get("claude_pid")):
+            continue
+        at = str(entry.get("registered_at") or "")
+        if not best or at > best_at:
+            best_at, best = at, str(tid)
+    return best
+
+
+def resolve_topic(env=None, pane_option_reader=read_pane_option, log=None,
+                  rex_block_reader=read_rex_block_binding):
     """Resolve THIS session's Telegram thread id.
 
     Returns the thread id as a str, or None if this is not a bridge session
@@ -82,18 +146,26 @@ def resolve_topic(env=None, pane_option_reader=read_pane_option, log=None):
         pane_option_reader: callable(pane) -> option str. Defaults to the live tmux
             reader; tests inject a stub so they never shell out.
         log: optional callable(str) for the rare env-vs-pane mismatch warning.
+        rex_block_reader: callable(block) -> thread id str, used only when
+            $TMUX_PANE is unset. Defaults to the registry scan; tests inject a stub.
     """
     env = os.environ if env is None else env
     env_tid = (env.get(ENV_THREAD) or "").strip()
     pane = (env.get("TMUX_PANE") or "").strip()
-    pane_tid = pane_option_reader(pane).strip() if pane else ""
+    if pane:
+        pane_tid = pane_option_reader(pane).strip()
+        source = "pane " + PANE_OPTION
+    else:
+        block = (env.get("REX_BLOCK") or "").strip()
+        pane_tid = (rex_block_reader(block) or "").strip() if block else ""
+        source = "registry rex_block"
 
     if env_tid and pane_tid and env_tid != pane_tid:
         # Should never happen (env is immutable per process; a rollover spawns a
-        # fresh process). If it does, the pane option is the durable truth.
+        # fresh process). If it does, the durable binding is the truth.
         if log:
-            log("bridge_resolve: {}={} disagrees with pane {}={}; using pane "
-                "(authoritative)".format(ENV_THREAD, env_tid, PANE_OPTION, pane_tid))
+            log("bridge_resolve: {}={} disagrees with {}={}; using the durable "
+                "binding".format(ENV_THREAD, env_tid, source, pane_tid))
         return pane_tid
     if pane_tid:
         return pane_tid          # authoritative, durable binding
@@ -102,31 +174,46 @@ def resolve_topic(env=None, pane_option_reader=read_pane_option, log=None):
     return None                  # not a bridge session
 
 
-def resolve(env=None, pane_option_reader=read_pane_option, log=None):
-    """Top-level resolver used by the hook / MCP / AUQ-hook. Pane-keyed only: the
-    `@telegram_thread_id` pane option (authoritative) or the TELEGRAM_BRIDGE_THREAD_ID
-    spawn env (the spawn-race window). Returns a thread id (str), or None when this
+def resolve(env=None, pane_option_reader=read_pane_option, log=None,
+            rex_block_reader=read_rex_block_binding):
+    """Top-level resolver used by the hook / MCP / AUQ-hook. Session-keyed only: the
+    `@telegram_thread_id` pane option (authoritative), the registry's rex_block for a
+    Rex block outside tmux, or the TELEGRAM_BRIDGE_THREAD_ID spawn env (the
+    spawn-race window). Returns a thread id (str), or None when this
     is not a bridge session (the caller then abstains). Binding is now programmatic
     for every path — spawn script for /new + rollover, router for /attach — so the
     pre-pane cwd fallback is gone (the clean cutover); a pane with no option is, by
     definition, not bridged. The caller loads the registry entry by thread id for
     its inbox / session_dir."""
-    return resolve_topic(env=env, pane_option_reader=pane_option_reader, log=log)
+    return resolve_topic(env=env, pane_option_reader=pane_option_reader, log=log,
+                         rex_block_reader=rex_block_reader)
 
 
 def _which_path():
-    """Diagnostic: report how THIS pane/session resolves (pane / env / none).
-    Run from a pane to see which binding signal wins."""
+    """Diagnostic: report how THIS pane/session resolves (pane / rex / env / none).
+    Run from a pane or Rex block to see which binding signal wins."""
     env_tid = (os.environ.get(ENV_THREAD) or "").strip()
     pane = (os.environ.get("TMUX_PANE") or "").strip()
-    pane_tid = read_pane_option(pane).strip() if pane else ""
-    if pane_tid:
-        return "pane", pane_tid
+    if pane:
+        pane_tid = read_pane_option(pane).strip()
+        if pane_tid:
+            return "pane", pane_tid
+    else:
+        block_tid = read_rex_block_binding((os.environ.get("REX_BLOCK") or "").strip())
+        if block_tid:
+            return "rex", block_tid
     if env_tid:
         return "env", env_tid
     return "none", None
 
 
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["--thread-id"]:
+        # Bare thread id (or nothing) for shell callers such as the /telegram skill.
+        tid = resolve()
+        if tid:
+            print(tid)
+        sys.exit(0)
     path, tid = _which_path()
     print("resolved via {}: thread_id={}".format(path, tid))

@@ -295,21 +295,22 @@ def _load_self_records():
     return recs
 
 
-def _select_transcript_by_pane(records, pane_id, mtime_of=None):
+def _select_transcript_by_pane(records, pane_id, mtime_of=None, key="pane_id"):
     """Pick the transcript_path of the self-record whose pane_id matches, or "".
 
     The EXACT join: the SessionStart hook records the session's TMUX_PANE, so this
     binds a registry entry's transcript to its actual session even when sessions
     share a cwd. tmux pane ids are unique per server lifetime, so a match is
     unambiguous; the newest-mtime tiebreak covers a pane that ran two sessions in
-    sequence. Returns "" when pane_id is falsy or no record matches."""
+    sequence. Returns "" when pane_id is falsy or no record matches. key="rex_block"
+    runs the same join on a Rex block id for a session outside tmux."""
     if not pane_id:
         return ""
     if mtime_of is None:
         mtime_of = os.path.getmtime
     best_m, best = -1.0, ""
     for rec in records:
-        if rec.get("pane_id") != pane_id:
+        if rec.get(key) != pane_id:
             continue
         tp = rec.get("transcript_path")
         if not tp:
@@ -1639,7 +1640,9 @@ def context_loop():
                 # earlier sweep made a cwd guess); fall back to cwd-newest only until a
                 # pane match exists. Persisted preserving pane_id/claude_pid/spawned.
                 _recs = _load_self_records()
-                _pane_tp = _select_transcript_by_pane(_recs, reg.get("pane_id"))
+                _pane_tp = (_select_transcript_by_pane(_recs, reg.get("pane_id"))
+                            or _select_transcript_by_pane(_recs, reg.get("rex_block"),
+                                                          key="rex_block"))
                 if _pane_tp:
                     if _pane_tp != reg.get("transcript_path"):
                         reg["transcript_path"] = _pane_tp

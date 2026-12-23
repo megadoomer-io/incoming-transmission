@@ -97,3 +97,16 @@ def test_select_transcript_skips_unstatable():
         return 50.0
 
     assert mod._select_transcript_for_cwd(records, "/a", mtime_of=mt) == "/here.jsonl"
+
+
+def test_select_transcript_by_rex_block():
+    mod = _load_router()
+    records = [
+        {"cwd": "/repo", "pane_id": None, "rex_block": "block:a", "transcript_path": "/t/a.jsonl"},
+        {"cwd": "/repo", "pane_id": None, "rex_block": "block:b", "transcript_path": "/t/b.jsonl"},
+    ]
+    out = mod._select_transcript_by_pane(records, "block:b", mtime_of=lambda p: 1.0,
+                                         key="rex_block")
+    assert out == "/t/b.jsonl"
+    # A record with pane_id None must not match a registry entry's pane_id None.
+    assert mod._select_transcript_by_pane(records, None, mtime_of=lambda p: 1.0) == ""
