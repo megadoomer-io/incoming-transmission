@@ -48,13 +48,11 @@
 
 import json
 import os
-import subprocess
 
-# The bridge's tmux binary. The hook/MCP run as children of an in-pane Claude, so a
-# bare `tmux` would also work via inherited $TMUX; we use the configured binary for
-# parity with the router and to be explicit about which tmux.
-TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX", "/opt/homebrew/bin/tmux")
-PANE_OPTION = "@telegram_thread_id"
+import bridge_backend
+
+TMUX_BIN = bridge_backend.TMUX_BIN
+PANE_OPTION = bridge_backend.PANE_OPTION
 ENV_THREAD = "TELEGRAM_BRIDGE_THREAD_ID"
 STATE_DIR = os.environ.get(
     "TELEGRAM_BRIDGE_STATE_DIR",
@@ -67,19 +65,9 @@ def read_pane_option(pane, tmux_bin=TMUX_BIN):
 
     Queried via the caller's own tmux server (the pane id came from the inherited
     $TMUX_PANE, so the matching server is the one this process lives in). Any error
-    — tmux missing, pane gone, option unset, wrong server — collapses to "" so the
+    (tmux missing, pane gone, option unset, wrong server) collapses to "" so the
     caller treats it as "not bound here" and abstains."""
-    if not pane:
-        return ""
-    try:
-        out = subprocess.run(
-            [tmux_bin, "display-message", "-p", "-t", pane, "#{%s}" % PANE_OPTION],
-            capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if out.returncode != 0:
-        return ""
-    return out.stdout.strip()
+    return bridge_backend.TmuxBackend(tmux_bin=tmux_bin, own_server=True).get_binding(pane)
 
 
 def _pid_alive(pid):

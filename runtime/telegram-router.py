@@ -38,6 +38,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import bridge_backend  # the terminals sessions live in (SessionBackend)
 import bridge_bind  # shared programmatic bind (create topic + stamp pane + register)
 
 TOKEN = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN", "")
@@ -822,68 +823,37 @@ HELP = (
 # bounds the fallback latency). Pane matching is STRICT — a pane is only nudged when its
 # live `claude` pid equals the topic's registry claude_pid — so keystrokes can
 # never land in the wrong pane (an interactive session, another topic).
-TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX", "/opt/homebrew/bin/tmux")
-TMUX_SESSION = os.environ.get("TELEGRAM_BRIDGE_TMUX_SESSION", "claude")
+TMUX_BIN = bridge_backend.TMUX_BIN
+TMUX_SESSION = bridge_backend.TMUX_SESSION
 
 
 def _tmux(*args):
     try:
-        return subprocess.run([*bridge_bind.tmux_argv(TMUX_BIN), *args], capture_output=True,
-                              text=True, timeout=10).stdout
+        return subprocess.run([*bridge_backend.tmux_argv(TMUX_BIN, bridge_backend.TMUX_SOCKET), *args],
+                              capture_output=True, text=True, timeout=10).stdout
     except Exception:
         return ""
 
 
-def _ppid_map():
-    """pid -> ppid for every process, from one `ps` call (macOS-friendly)."""
-    try:
-        out = subprocess.run(["ps", "-o", "pid=,ppid=", "-ax"],
-                             capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return {}
-    m = {}
-    for line in out.splitlines():
-        toks = line.split()
-        if len(toks) < 2:
-            continue
-        try:
-            m[int(toks[0])] = int(toks[1])
-        except ValueError:
-            continue
-    return m
-
-
 def _pane_for_claude_pid(target_pid):
-    """The tmux pane whose process IS, or is an ancestor of, target_pid.
+    """The tmux pane whose process IS, or is an ancestor of, target_pid (see
+    TmuxBackend.locate_pid)."""
+    return TMUX.locate_pid(target_pid)
 
-    Spawned bridge sessions launch `claude` directly as the pane command, so the
-    registry's claude_pid equals the pane's #{pane_pid}; a shell-wrapped session
-    has claude as a descendant. Walking UP from target_pid to the first pid that
-    is a pane_pid handles both, and matches by pid identity (never by name), so a
-    nudge can only ever reach the exact session that owns the topic."""
-    out = _tmux("list-panes", "-s", "-t", "=" + TMUX_SESSION,
-                "-F", "#{pane_id}\t#{pane_pid}")
-    pane_by_pid = {}
-    for line in out.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 2:
-            continue
-        try:
-            pane_by_pid[int(parts[1])] = parts[0]
-        except ValueError:
-            continue
-    if not pane_by_pid:
-        return None
-    ppid_of = _ppid_map()
-    pid = target_pid
-    for _ in range(64):  # bounded walk up the process tree
-        if pid in pane_by_pid:
-            return pane_by_pid[pid]
-        nxt = ppid_of.get(pid)
-        if not nxt or nxt == pid or nxt <= 1:
-            break
-        pid = nxt
-    return None
+
+# The backend calls back through _tmux and _pane_for_claude_pid, the module-level
+# seams the tests patch.
+TMUX = bridge_backend.TmuxBackend(run=lambda *a, **k: _tmux(*a),
+                                  pane_for_pid=lambda pid: _pane_for_claude_pid(pid),
+                                  session=TMUX_SESSION, tmux_bin=TMUX_BIN,
+                                  socket=bridge_backend.TMUX_SOCKET)
+BACKENDS = {TMUX.name: TMUX}
+
+
+def backend_for(reg):
+    """The SessionBackend that owns registry entry `reg`, or None when this router
+    has no implementation for it."""
+    return BACKENDS.get(bridge_backend.backend_name(reg))
 
 
 def _pane_label(cwd, window_name):
@@ -908,33 +878,25 @@ def list_unattached_claude_panes():
     to that pane. Returns [(pane_id, window_index, label), ...], where label is the
     cwd basename (see _pane_label) — the readable project name you pick a session
     by, not the (process-tracked) window name."""
-    out = _tmux("list-panes", "-s", "-t", "=" + TMUX_SESSION,
-                "-F", "#{pane_id}\t#{window_index}\t#{window_name}\t"
-                      "#{pane_current_command}\t#{pane_current_path}")
     claude_panes = []
-    for line in out.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 5:
-            continue
-        pane_id, widx, wname, curcmd, cwd = parts
+    for pane_id, widx, wname, cwd in TMUX.list_candidates():
         # Adopt only LIVE, user claude sessions in normally-named windows. Skip
         # bridge-managed windows (tg-* — the bridge's domain; an unregistered one is
         # a STALE bridge session, a #6 reap concern, not an adopt candidate) and
         # retired windows (DEAD ...). The legacy "tg:" prefix is still matched for
         # windows spawned before the tmux-3.7 colon rename (see telegram-spawn.sh).
-        if ("claude" in curcmd.lower()
-                and not wname.startswith(("tg-", "tg:"))
+        if (not wname.startswith(("tg-", "tg:"))
                 and not wname.startswith("DEAD")):
             claude_panes.append((pane_id, widx, _pane_label(cwd, wname)))
     bridged = set()
     if REGISTRY_DIR.is_dir():
         for f in REGISTRY_DIR.glob("*.json"):
             try:
-                cp = json.loads(f.read_text()).get("claude_pid")
+                reg = json.loads(f.read_text())
             except (ValueError, OSError):
                 continue
-            if cp:
-                pane = _pane_for_claude_pid(int(cp))
+            if backend_for(reg) is TMUX:
+                pane = TMUX.find_session(reg)
                 if pane:
                     bridged.add(pane)
     return [p for p in claude_panes if p[0] not in bridged]
@@ -951,8 +913,7 @@ def _attach_one(chat_id, target):
     pane_id = target[0]
     # claude is the pane command (or a descendant), so storing the pane pid lets
     # _pane_for_claude_pid match by walking UP from it.
-    cwd = _tmux("display-message", "-p", "-t", pane_id, "#{pane_current_path}").strip()
-    pane_pid = _tmux("display-message", "-p", "-t", pane_id, "#{pane_pid}").strip()
+    cwd, pane_pid = TMUX.describe(pane_id)
     try:
         branch = subprocess.run(["git", "-C", cwd, "branch", "--show-current"],
                                 capture_output=True, text=True, timeout=5).stdout.strip()
@@ -964,8 +925,7 @@ def _attach_one(chat_id, target):
                                     spawned=False, log=log)
     if new_tid is None:
         return None
-    _tmux("send-keys", "-t", pane_id, "-l", "/telegram-bridge")
-    _tmux("send-keys", "-t", pane_id, "Enter")
+    TMUX.send_text(pane_id, "/telegram-bridge")
     log("attach: bound pane {} ({}) to topic {}".format(pane_id, target[2], new_tid))
     return new_tid
 
@@ -998,10 +958,9 @@ def clear_stale_pane_options():
     started in that pane. Here the router unsets it programmatically on any pane in
     a DEAD-renamed window. Idempotent, cheap (one list-panes per sweep), never
     raises. (kill_old=true destroys the pane, so its option is already gone.)"""
-    out = _tmux("list-panes", "-s", "-t", "=" + TMUX_SESSION,
-                "-F", "#{pane_id}\t#{window_name}\t#{@telegram_thread_id}")
+    out = TMUX.list_session_panes("#{pane_id}\t#{window_name}\t#{@telegram_thread_id}")
     for pane_id in _stale_pane_ids(out):
-        _tmux("set-option", "-pu", "-t", pane_id, "@telegram_thread_id")
+        TMUX.clear_binding(pane_id)
         log("backstop: cleared stale @telegram_thread_id on DEAD pane {}".format(pane_id))
 
 
@@ -1014,16 +973,14 @@ def _pane_bound_to_thread(list_panes_output, pane_id, tkey):
     carries a different/absent binding (it was re-bound or its option was cleared).
     The option value is a numeric thread id and pane_id has no tab, so a 2-field
     tab split is safe; an unset option yields an empty second field (-> unbound)."""
+    return _bound_in(bridge_backend.parse_pane_bindings(list_panes_output), pane_id, tkey)
+
+
+def _bound_in(bindings, pane_id, tkey):
+    """Is `pane_id` present in a TmuxBackend.list_bindings() map AND bound to `tkey`?"""
     if not pane_id:
         return False
-    for line in list_panes_output.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 2:
-            continue
-        pid, opt = parts
-        if pid == pane_id:
-            return opt == str(tkey)
-    return False
+    return bindings.get(pane_id) == str(tkey)
 
 
 def _windows_to_reap(windows, seen, now_mono, grace_seconds):
@@ -1072,8 +1029,7 @@ def reap_stale_windows(chat_id):
     global _reap_seen
     cfg = load_compaction_cfg()
     grace = max(60, int(cfg.get("window_reap_grace_seconds", 3600) or 3600))
-    out = _tmux("list-windows", "-t", "=" + TMUX_SESSION,
-                "-F", "#{window_id}\t#{window_name}\t#{pane_dead}")
+    out = TMUX.list_windows("#{window_id}\t#{window_name}\t#{pane_dead}")
     windows = []
     for line in out.splitlines():
         parts = line.split("\t")
@@ -1086,7 +1042,7 @@ def reap_stale_windows(chat_id):
     name_of = {w[0]: w[1] for w in windows}
     killed = []
     for wid in reap:
-        _tmux("kill-window", "-t", wid)
+        TMUX.kill(wid)
         killed.append(name_of.get(wid, wid))
         log("window-reaper: killed stale window {} ({})".format(wid, name_of.get(wid, "?")))
     if killed and chat_id is not None:
@@ -1111,12 +1067,12 @@ def _nudge_pane(reg, text, kind):
         thread_id = reg.get("thread_id")
         if not cpid or thread_id is None:
             return False
-        pane = _pane_for_claude_pid(int(cpid))
+        backend = backend_for(reg)
+        pane = backend.find_session(reg) if backend else None
         if not pane:
             log("{}: no matching pane for topic {} (claude_pid {})".format(kind, thread_id, cpid))
             return False
-        _tmux("send-keys", "-t", pane, "-l", text)
-        _tmux("send-keys", "-t", pane, "Enter")
+        backend.send_text(pane, text)
         log("{}: nudged topic {} (pane {})".format(kind, thread_id, pane))
         return True
     except Exception as e:
@@ -1328,11 +1284,12 @@ def handle_wedge(reg, tkey, chat_id, dwell_s):
     if (INBOX_ROOT / tkey / "perm-pending.json").exists():
         _wedge_state.pop(tkey, None)
         return
-    pane = _pane_for_claude_pid(int(cpid))
+    backend = backend_for(reg)
+    pane = backend.find_session(reg) if backend else None
     if not pane:
         _wedge_state.pop(tkey, None)
         return
-    tail = _tmux("capture-pane", "-p", "-t", pane)
+    tail = backend.capture(pane)
     sig = detect_wedge(tail)
     if sig is None:
         _wedge_state.pop(tkey, None)   # recovered or never wedged
@@ -1349,7 +1306,7 @@ def handle_wedge(reg, tkey, chat_id, dwell_s):
     # Ripe wedge: cancel it (Esc), tell the session why, ping the owner.
     excerpt = wedge_excerpt(tail)
     mins = int((now - prev["first_seen"]) // 60)
-    _tmux("send-keys", "-t", pane, "Escape")
+    backend.send_key(pane, bridge_backend.KEY_ESCAPE)
     prev["acted"] = True
     _wedge_state[tkey] = prev
     log("wedge: cancelled topic {} pane {} sig={} dwell~{}m: {}".format(
@@ -1552,7 +1509,8 @@ def handle_hung_tool(reg, tkey, chat_id, dwell_s):
     if (sess_dir / "perm-pending.json").exists() or (sess_dir / "auq-pending.json").exists():
         _hung_tool_state.pop(tkey, None)
         return
-    pane = _pane_for_claude_pid(int(cpid))
+    backend = backend_for(reg)
+    pane = backend.find_session(reg) if backend else None
     if not pane:
         _hung_tool_state.pop(tkey, None)
         return
@@ -1562,7 +1520,7 @@ def handle_hung_tool(reg, tkey, chat_id, dwell_s):
         return
     prev = _hung_tool_state.get(tkey, {})
     mins = int((time.monotonic() - prev.get("first_seen", time.monotonic())) // 60)
-    _tmux("send-keys", "-t", pane, "Escape")
+    backend.send_key(pane, bridge_backend.KEY_ESCAPE)
     prev["acted"] = True
     _hung_tool_state[tkey] = prev
     log("hung-tool: cancelled topic {} pane {} tool={} dwell~{}m".format(
@@ -1991,9 +1949,8 @@ def reconcile_sessions_topics(chat_id):
                     # adds no false positives. (The session-scoped list-panes probes
                     # elsewhere are deliberate — they only operate on bridge-managed
                     # windows in the shared session.)
-                    _panes_out = _tmux("list-panes", "-a",
-                                       "-F", "#{pane_id}\t#{@telegram_thread_id}")
-                bound = _pane_bound_to_thread(_panes_out, pane_id, tkey)
+                    _panes_out = TMUX.list_bindings()
+                bound = _bound_in(_panes_out, pane_id, tkey)
                 if bound:
                     alive = True
                 else:
@@ -2166,14 +2123,8 @@ def handle_message(msg, state):
             send_message(chat_id, "spawn script missing: {}".format(SPAWN_SCRIPT),
                          thread_id=thread_id, reply_to=message_id)
             return
-        spawn_args = ["/bin/bash", str(SPAWN_SCRIPT)]
-        if intent:
-            spawn_args += ["--intent", intent]
-        spawn_args.append(target)
         try:
-            proc = subprocess.run(
-                spawn_args,
-                capture_output=True, text=True, timeout=30, env=dict(os.environ))
+            proc = TMUX.spawn(SPAWN_SCRIPT, target, intent)
         except Exception as e:
             send_message(chat_id, "spawn failed: {}".format(e),
                          thread_id=thread_id, reply_to=message_id)

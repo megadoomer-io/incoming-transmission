@@ -28,18 +28,12 @@ import time
 import urllib.error
 import urllib.request
 
-TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX", "/opt/homebrew/bin/tmux")
-# tmux's default socket is named "default", so `-L default` matches a bare `tmux`.
-TMUX_SOCKET = os.environ.get("TELEGRAM_BRIDGE_TMUX_SOCKET", "default")
-PANE_OPTION = "@telegram_thread_id"
+import bridge_backend
 
-
-def tmux_argv(tmux_bin=TMUX_BIN, socket=TMUX_SOCKET):
-    """argv prefix for a tmux call. Inside a pane, $TMUX already names the right
-    server; the configured socket is for callers outside tmux (router, spawn)."""
-    if os.environ.get("TMUX"):
-        return [tmux_bin]
-    return [tmux_bin, "-L", socket]
+TMUX_BIN = bridge_backend.TMUX_BIN
+TMUX_SOCKET = bridge_backend.TMUX_SOCKET
+PANE_OPTION = bridge_backend.PANE_OPTION
+tmux_argv = bridge_backend.tmux_argv
 STATE_DIR = os.environ.get(
     "TELEGRAM_BRIDGE_STATE_DIR",
     os.path.join(os.path.expanduser("~"), ".local", "state", "telegram-bridge"))
@@ -77,15 +71,7 @@ def create_forum_topic(token, chat_id, name, retries=3, log=None, sleep=time.sle
 def stamp_pane(pane_id, thread_id, tmux_bin=TMUX_BIN):
     """Set the pane's @telegram_thread_id option (the authoritative, durable
     binding bridge_resolve reads). Best-effort; returns False on any failure."""
-    if not pane_id:
-        return False
-    try:
-        subprocess.run([*tmux_argv(tmux_bin), "set-option", "-p", "-t", pane_id,
-                        PANE_OPTION, str(thread_id)],
-                       capture_output=True, timeout=10)
-        return True
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return bridge_backend.TmuxBackend(tmux_bin=tmux_bin).set_binding(pane_id, thread_id)
 
 
 def write_registry_entry(thread_id, *, pane_id=None, claude_pid=None, cwd="",
@@ -94,8 +80,8 @@ def write_registry_entry(thread_id, *, pane_id=None, claude_pid=None, cwd="",
     """Write registry/<thread>.json atomically. transcript_path is left empty by
     default; the router's context-loop backfill fills it (matched by pane_id or
     rex_block). rex_block is the Rex block id bridge_resolve matches against
-    $REX_BLOCK; it is omitted from the entry when unset. Returns the entry dict, or
-    None on error."""
+    $REX_BLOCK; it is omitted from the entry when unset. "backend" names the
+    SessionBackend that owns the entry. Returns the entry dict, or None on error."""
     tid = int(thread_id)
     if inbox_path is None:
         inbox_path = "/tmp/claude-telegram/sessions/%d/inbox.jsonl" % tid
@@ -113,6 +99,7 @@ def write_registry_entry(thread_id, *, pane_id=None, claude_pid=None, cwd="",
     }
     if rex_block:
         entry["rex_block"] = rex_block
+    entry["backend"] = bridge_backend.backend_name(entry)
     try:
         os.makedirs(registry_dir, exist_ok=True)
         path = os.path.join(registry_dir, "%d.json" % tid)
@@ -221,12 +208,7 @@ def _self_bind_main():
     # block there is no pane pid; store the claude process found above us.
     pane_pid = ""
     if pane:
-        try:
-            pane_pid = subprocess.run(
-                [*tmux_argv(), "display-message", "-p", "-t", pane, "#{pane_pid}"],
-                capture_output=True, text=True, timeout=10).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pane_pid = ""
+        pane_pid = bridge_backend.TmuxBackend().describe_pid(pane)
     else:
         pane_pid = str(find_claude_ancestor(os.getppid()) or "")
         if not pane_pid:
