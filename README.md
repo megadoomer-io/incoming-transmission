@@ -236,6 +236,47 @@ group that sh reads in full before starting uv. uv reads the file again itself, 
 replace a hook by rename (`install.sh` does), not with an in-place `cp`. Register the hook files by path as before; nothing changes in
 `settings.json`.
 
+### Wait policy
+
+How long a permission request or an AskUserQuestion waits for your phone answer
+depends on who is at the session:
+
+| Session | Wait | When nobody answers |
+|---------|------|---------------------|
+| Attended (you started it, or `/telegram`-attached it) | until answered, up to `TELEGRAM_BRIDGE_ATTENDED_WAIT_S` (default 604500s, 5 minutes under 7 days; `0` = no limit) | the hook denies with no Telegram message (the model may ask again); the AUQ MCP returns `timed_out`, also silently |
+| Unattended: a `/new` spawn (`TELEGRAM_BRIDGE_SPAWNED`) or a worker (`CLAUDE_WORKER_KEY`) | `TELEGRAM_BRIDGE_UNATTENDED_WAIT_S`, default 1700s (permission hook, AUQ MCP) or 600s (legacy AUQ hook) | explicit deny, and a "timed out" / "no answer" message in the topic |
+
+Unattended waits stay finite because a hook that outlives its `timeout` in
+`settings.json` falls through to the normal permission flow, and a spawn's
+`dontAsk` mode with `Bash(*)` allowed would then run the call ungated. For the same
+reason the hook never abstains once it has asked: every ending is an explicit
+decision. It also reads its own `timeout` from `~/.claude/settings.json` (600s when
+unset) and finishes before it: 100s early when unattended, 300s early when
+attended. An install still on the old 1800s timeout therefore waits 1700s
+unattended and 1500s attended.
+
+A wait also ends, with a deny, when the session goes away: the hook launcher or
+its parent exits, the topic's registry entry is removed, or the recorded `claude`
+process dies. An AskUserQuestion call ends when Claude Code cancels it or a newer
+AskUserQuestion call starts. Unless Claude Code sent a progress token or
+`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` is `0`, it also ends just before that idle
+limit (30 minutes by default), so a call Claude Code has dropped doesn't keep
+capturing typed replies. Set the outer limits to match the backstop:
+
+- the permission hook's `timeout` in `settings.json`: `604800` (7 days; Claude Code
+  caps hook timers near 24.8 days);
+- the AUQ MCP's per-server `"timeout": 604800000` (ms), which the rendered
+  `telegram-auq-mcp.json` carries;
+- `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`, so a quiet AskUserQuestion call isn't
+  dropped after 30 minutes. The server also sends progress notifications every
+  60s when Claude Code asks for them.
+
+Each request has an id carried in its buttons. A tap on a request that is no
+longer pending (answered, timed out, cancelled, or replaced) gets a "no longer
+pending" toast and its buttons are removed; nothing reaches the session. Two
+permission requests can wait at once: taps on either are accepted, and a typed reply
+answers the newer one.
+
 ## Claude Code wiring
 
 `incoming-transmission` plugs into Claude Code at these points (all optional except
@@ -259,9 +300,11 @@ the skill):
    ```json
    { "hooks": { "PreToolUse": [
        { "matcher": "Write|Edit|NotebookEdit|Bash|mcp__.*",
-         "hooks": [ { "type": "command", "timeout": 1800,
+         "hooks": [ { "type": "command", "timeout": 604800,
            "command": "~/.telegram-bridge/telegram-permission-hook.py" } ] } ] } }
    ```
+   > The `timeout` (seconds) bounds an attended wait; see [Wait policy](#wait-policy).
+   >
    > **Must be `settings.json`, not `settings.local.json`.** Claude Code does not
    > load PreToolUse hooks from `.local` in spawned/headless sessions, so a `.local`
    > registration silently never fires. The hook self-scopes to bridge sessions (it

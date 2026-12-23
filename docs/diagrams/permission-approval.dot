@@ -25,7 +25,7 @@ digraph permission_approval {
     allowrule [label="allow (no round-trip)", fillcolor="#e6f4ea"];
 
     post      [label="post preview to topic — buttons:\nApprove · Always allow · Approve+note\nDeny · Deny+redirect", fillcolor="#e8f0fe", color="#1a73e8"];
-    block     [label="hook BLOCKS on perm-answer.json\n(auto-deny after ~28 min)"];
+    block     [label="hook BLOCKS on perm-answer.json\n(attended: no deadline;\nspawn/worker: auto-deny after ~28 min)"];
     answer    [label="you tap / type; router writes\nperm-answer.json (note → inbox)"];
 
     decide    [label="decision", shape=diamond, fillcolor="#fffde7"];

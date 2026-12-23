@@ -465,8 +465,10 @@ Posture is `spawned_mode` in `~/.telegram-bridge/permissions.json` (read live):
 
 The round-trip (risk-tiered/ask): the hook posts the change preview to the topic
 with inline buttons — **✅ Approve**, **✅ Always allow**, **✍️ Approve + note**,
-**⛔ Deny**, **✍️ Deny + redirect** — and blocks until you answer (auto-deny after
-~28 min; the hook's `timeout` in settings.json is 30 min). A typed reply also works:
+**⛔ Deny**, **✍️ Deny + redirect** — and blocks until you answer. An attended
+session waits without a deadline (backstop just under 7 days, then a quiet deny); a
+`/new` spawn or worker auto-denies after ~28 min. See the README "Wait
+policy". A tap on a request that's no longer pending just says so. A typed reply also works:
 `y` / `n`, or `y <note>` / `n <do this instead>`; unreadable input is re-prompted.
 
 - **Approve / Deny** → allow / deny the one call.

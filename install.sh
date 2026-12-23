@@ -191,8 +191,8 @@ cat <<EOF
    - Tier-2 permission hook -> $PREFIX/telegram-permission-hook.py as a PreToolUse
      hook in ~/.claude/settings.json (NOT settings.local.json -- Claude Code ignores
      .local hooks in spawned sessions). Matcher "Write|Edit|NotebookEdit|Bash|mcp__.*",
-     timeout 1800. Gates dangerous tool calls in every bridge session (tap-to-approve
-     on your phone); see the README "Claude Code wiring" snippet.
+     timeout 604800. Gates dangerous tool calls in every bridge session (tap-to-approve
+     on your phone); see the README "Claude Code wiring" snippet and "Wait policy".
    - (optional) AskUserQuestion MCP from $PREFIX/telegram-auq-mcp.json
    - (optional) alert hooks -> $PREFIX/telegram-alert.py for Notification (matcher
      "elicitation_dialog") and Stop; see the README snippet.
