@@ -131,20 +131,38 @@ def test_stop_telegram_mcp_counts_as_sent(alert, tmp_path):
                               "transcript_path": tp}) is None
 
 
-def _uprompt(text, uuid):
-    return dict(_user(text), uuid=uuid)
+def _done_entry(text, uuid):
+    return dict(_assistant(_text(text)), uuid=uuid)
 
 
-def test_stop_alerts_once_per_turn(alert, tmp_path):
+def test_stop_alerts_once_per_turn_end(alert, tmp_path):
     p = {"hook_event_name": "Stop", "session_id": "s4",
-         "transcript_path": _transcript(tmp_path, [_uprompt("go", "u1"), _assistant(_text("a"))])}
+         "transcript_path": _transcript(tmp_path, [_user("go"), _done_entry("a", "a1")])}
     assert alert.build_alert(p, now=10_000) is not None
-    assert alert.build_alert(p, now=10_005) is None                    # same turn again
+    assert alert.build_alert(p, now=10_500) is None                    # same turn end
     assert alert.build_alert(dict(p, session_id="other"), now=10_005) is not None
-    # A new turn a minute later alerts: no time window on Done.
-    p["transcript_path"] = _transcript(tmp_path, [_uprompt("go", "u1"), _assistant(_text("a")),
-                                                  _uprompt("more", "u2"), _assistant(_text("b"))])
-    assert alert.build_alert(p, now=10_060) is not None
+    # A later turn end alerts, even one with no new typed prompt (a background
+    # task resuming the model).
+    p["transcript_path"] = _transcript(tmp_path, [_user("go"), _done_entry("a", "a1"),
+                                                  _done_entry("b", "a2")])
+    assert alert.build_alert(p, now=10_600) is not None
+
+
+def test_done_floor_limits_rapid_turns(alert, tmp_path):
+    def at(uuid):
+        return {"hook_event_name": "Stop", "session_id": "loop",
+                "transcript_path": _transcript(tmp_path, [_user("tick"), _done_entry("t", uuid)])}
+    assert alert.build_alert(at("t1"), now=1000) is not None
+    assert alert.build_alert(at("t2"), now=1060) is None                # inside the floor
+    assert alert.build_alert(at("t3"), now=1000 + alert.DONE_FLOOR_SECONDS) is not None
+
+
+def test_plan_alert_writes_nothing(alert, tmp_path):
+    tp = _transcript(tmp_path, [_user("go"), _done_entry("a", "a1")])
+    p = {"hook_event_name": "Stop", "session_id": "pure", "transcript_path": tp}
+    assert alert.plan_alert(p, now=1)[0].startswith("✅")
+    assert alert.plan_alert(p, now=2)[0].startswith("✅")
+    assert not os.path.exists(alert.DEBOUNCE_DIR)
 
 
 def test_stop_hook_active_is_ignored(alert, tmp_path):
@@ -186,7 +204,7 @@ def _run_main(alert, monkeypatch, payload, thread="2200", token="tok", sent=True
     calls = []
     monkeypatch.setattr(alert, "send",
                         lambda tok, chat, tid, text: calls.append((tok, chat, tid, text)) or sent)
-    alert.main(stdin=io.StringIO(json.dumps(payload)), now=5000)
+    alert.main(stdin=io.StringIO(json.dumps(payload)), env={}, now=5000)
     return calls
 
 
@@ -451,8 +469,17 @@ def test_owns_topic_unrecorded_uses_structure(alert, tmp_path):
     assert alert.owns_topic(7, 40, child, none) is False
 
 
-def test_owns_topic_fails_closed_without_claude(alert, tmp_path):
-    assert alert.owns_topic(7, 40, _table((40, 1, "node")), str(tmp_path)) is False
+def test_owns_topic_lets_alert_through_without_claude(alert, tmp_path):
+    # A node install or a failed ps: nothing identifies another owner.
+    assert alert.owns_topic(7, 40, _table((40, 1, "node")), str(tmp_path)) is True
+    assert alert.owns_topic(7, 40, {}, str(tmp_path)) is True
+
+
+def test_nested_claude_leaves_no_alert_state(alert, monkeypatch, tmp_path):
+    tp = _transcript(tmp_path, [_user("go"), _assistant(_text("x"))])
+    _run_main(alert, monkeypatch, {"hook_event_name": "Stop", "session_id": "kid",
+                                   "transcript_path": tp}, nested=True)
+    assert not os.path.exists(alert.DEBOUNCE_DIR)
 
 
 def test_session_label_prefers_project_dir(alert, tmp_path):

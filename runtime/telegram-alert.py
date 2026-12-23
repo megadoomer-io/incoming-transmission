@@ -20,16 +20,16 @@
 #   - elicitation_dialog alerts "blocked on you": a dialog waiting mid-turn, which
 #     no Stop covers. Permission prompts and AskUserQuestion are already forwarded
 #     by the PreToolUse hooks.
-# Done goes out once per turn (keyed on the turn's prompt); a dialog alert at most
-# once per DEBOUNCE_SECONDS per session. Alerts name the session (its project
+# Done goes out once per turn end, at most once per DONE_FLOOR_SECONDS per session;
+# a dialog alert at most once per DEBOUNCE_SECONDS per session. Alerts name the session (its project
 # directory's basename) and never carry message or transcript content.
 #
 # A `claude -p` started by a bridged session inherits its TMUX_PANE and
-# TELEGRAM_BRIDGE_THREAD_ID, so it resolves to the parent's topic. The hook only
-# posts when its nearest claude ancestor is the topic's recorded owner (the
-# registry's claude_pid, or the claude directly under that pane process). With no
-# recorded owner it posts only when no claude sits above its own. Both need the
-# native `claude` binary, whose process is named claude.
+# TELEGRAM_BRIDGE_THREAD_ID, so it resolves to the parent's topic. The hook skips
+# when its nearest claude ancestor is not the topic's session: not the registry's
+# claude_pid, and not reaching it without another claude in between. With no
+# recorded pid it skips when a claude sits above its own. When no claude process is
+# found (a node install, ps failing) the check is skipped and the alert goes out.
 #
 # Delivery: the bot token comes from this host's bridge config (the router's
 # launchd plist, or an env file), never the session env, so every session on the
@@ -69,6 +69,9 @@ TOKEN_KEY = "TELEGRAM_BRIDGE_BOT_TOKEN"
 
 SEND_TIMEOUT_SECONDS = 3
 DEBOUNCE_SECONDS = 600
+# Floor between Done alerts for one session, so a /loop or cron prompt every
+# minute doesn't page every minute. Chosen by judgment, not measured.
+DONE_FLOOR_SECONDS = 120
 # Spool appends give up after this long, well inside the 10s hook timeout; the
 # router holds a claim's lock for a whole drain.
 SPOOL_LOCK_SECONDS = 2
@@ -166,65 +169,48 @@ def _sends_to_topic(block):
 
 
 def last_turn(entries):
-    """(turn_key, sent_to_topic) for the turn after the last prompt. turn_key is
-    the prompt's uuid (or timestamp), "" when the transcript shows no prompt."""
-    start, key = 0, ""
+    """(turn_key, sent_to_topic). turn_key is the uuid of the last assistant entry,
+    which marks this turn end even when the turn began without a typed prompt; ""
+    when there is none. sent_to_topic covers the turn after the last prompt."""
+    start = 0
     for i in range(len(entries) - 1, -1, -1):
         if _is_prompt(entries[i]):
             start = i + 1
-            key = str(entries[i].get("uuid") or entries[i].get("timestamp") or "")
             break
-    sent = any(_sends_to_topic(b)
-               for e in entries[start:] if e.get("type") == "assistant"
-               for b in (e.get("message") or {}).get("content") or [])
+    key, sent = "", False
+    for e in entries[start:]:
+        if e.get("type") != "assistant":
+            continue
+        key = str(e.get("uuid") or e.get("timestamp") or key)
+        if any(_sends_to_topic(b) for b in (e.get("message") or {}).get("content") or []):
+            sent = True
     return key, sent
 
 
-def _safe(session_id):
-    return "".join(c if c.isalnum() or c in "-_." else "_" for c in session_id)[:128] \
-        or "session"
+def _state_path(session_id, kind, state_dir=None):
+    state_dir = DEBOUNCE_DIR if state_dir is None else state_dir
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in session_id)[:128]
+    return os.path.join(state_dir, "%s.%s" % (safe or "session", kind))
 
 
-def _debounced(session_id, kind, now, debounce_dir=None):
-    """True if a `kind` alert went out for this session within the debounce
-    window; otherwise record `now` and return False."""
-    debounce_dir = DEBOUNCE_DIR if debounce_dir is None else debounce_dir
-    path = os.path.join(debounce_dir, "%s.%s" % (_safe(session_id), kind))
+def _last_sent(session_id, kind):
+    """(key, ts) of the last `kind` alert for this session, ("", 0) if none."""
     try:
-        if now - os.path.getmtime(path) < DEBOUNCE_SECONDS:
-            return True
-    except OSError:
-        pass
+        with open(_state_path(session_id, kind)) as fh:
+            rec = json.load(fh)
+        return str(rec.get("key") or ""), float(rec.get("ts") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "", 0.0
+
+
+def record_sent(session_id, kind, key, now):
+    path = _state_path(session_id, kind)
     try:
-        os.makedirs(debounce_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:
-            fh.write(str(int(now)))
-        os.utime(path, (now, now))
+            json.dump({"key": key, "ts": now}, fh)
     except OSError:
         pass
-    return False
-
-
-def _already_sent(session_id, kind, key, debounce_dir=None):
-    """True if a `kind` alert for `key` already went out for this session;
-    otherwise record `key` and return False. An empty key never dedupes."""
-    if not key:
-        return False
-    debounce_dir = DEBOUNCE_DIR if debounce_dir is None else debounce_dir
-    path = os.path.join(debounce_dir, "%s.%s" % (_safe(session_id), kind))
-    try:
-        with open(path) as fh:
-            if fh.read() == key:
-                return True
-    except OSError:
-        pass
-    try:
-        os.makedirs(debounce_dir, exist_ok=True)
-        with open(path, "w") as fh:
-            fh.write(key)
-    except OSError:
-        pass
-    return False
 
 
 def _session_label(payload, env):
@@ -232,9 +218,9 @@ def _session_label(payload, env):
     return os.path.basename(str(path).rstrip("/")) or "session"
 
 
-def build_alert(payload, now=None, env=None):
-    """The alert text for this hook payload, or None when this moment doesn't
-    alert. Stop handling reads the transcript and the debounce state."""
+def plan_alert(payload, now=None, env=None):
+    """(text, session_id, kind, key) for this hook payload, or None when this
+    moment doesn't alert. Reads the transcript and alert state; writes nothing."""
     now = time.time() if now is None else now
     event = payload.get("hook_event_name") or ""
     session = str(payload.get("session_id") or "")
@@ -242,17 +228,31 @@ def build_alert(payload, now=None, env=None):
     if event == "Notification":
         if payload.get("notification_type") != "elicitation_dialog":
             return None
-        if _debounced(session, "elicitation_dialog", now):
+        last_ts = _last_sent(session, "elicitation_dialog")[1]
+        if last_ts and now - last_ts < DEBOUNCE_SECONDS:
             return None
-        return "❓ Needs your input in " + label
+        return ("❓ Needs your input in " + label, session, "elicitation_dialog", "")
     if event == "Stop":
         if payload.get("stop_hook_active"):
             return None
         key, sent = last_turn(_transcript_tail(payload.get("transcript_path") or ""))
-        if sent or _already_sent(session, "done", key):
+        if sent:
             return None
-        return "✅ Done in " + label
+        last_key, last_ts = _last_sent(session, "done")
+        if (key and key == last_key) or (last_ts and now - last_ts < DONE_FLOOR_SECONDS):
+            return None
+        return ("✅ Done in " + label, session, "done", key)
     return None
+
+
+def build_alert(payload, now=None, env=None):
+    """plan_alert, recording the alert as sent; returns its text or None."""
+    now = time.time() if now is None else now
+    plan = plan_alert(payload, now, env)
+    if not plan:
+        return None
+    record_sent(plan[1], plan[2], plan[3], now)
+    return plan[0]
 
 
 def _recorded_owner(thread_id, registry_dir=None):
@@ -267,22 +267,25 @@ def _recorded_owner(thread_id, registry_dir=None):
 
 
 def owns_topic(thread_id, start_pid=None, table=None, registry_dir=None):
-    """True when the claude running this hook is the session bound to the topic,
-    not a claude that session started. Fails closed when no claude ancestor is
-    found."""
+    """False only when a claude other than the topic's session is positively
+    identified as running this hook (a claude that session started). Lets the alert
+    through when the process table is empty or holds no claude ancestor."""
     start_pid = os.getppid() if start_pid is None else start_pid
     if table is None:
         table = bridge_bind._process_table(timeout=PS_TIMEOUT_SECONDS)
     owner = bridge_bind.find_claude_ancestor(start_pid, table)
     if owner is None:
-        return False
+        sys.stderr.write("telegram-alert: no claude process above the hook; "
+                         "skipping the nested-session check\n")
+        return True
     recorded = _recorded_owner(thread_id, registry_dir)
     parent = (table.get(owner) or (0, ""))[0]
     if recorded is None:
         return not (parent > 1 and bridge_bind.find_claude_ancestor(parent, table))
     if owner == recorded:
         return True
-    # recorded is a pane's shell: owner must reach it with no other claude between.
+    # The owner's ancestors must reach the recorded pid (a pane's process or a
+    # wrapper) with no other claude in between.
     pid = parent
     for _ in range(64):
         rec = table.get(pid)
@@ -375,9 +378,11 @@ def main(stdin=sys.stdin, env=None, now=None):
         thread_id = int(bridge_resolve.resolve(env=env) or "")
     except ValueError:
         return                                 # unbound, or not a forum topic id
-    text = build_alert(payload, now)
-    if not text or not owns_topic(thread_id):
+    plan = plan_alert(payload, now, env)
+    if not plan or not owns_topic(thread_id):
         return
+    text, session, kind, key = plan
+    record_sent(session, kind, key, now)
     token, chat_id = read_host_token(), read_chat_id()
     if token and chat_id is not None and send(token, chat_id, thread_id, text):
         return
