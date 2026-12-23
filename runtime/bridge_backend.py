@@ -10,14 +10,15 @@
 # bridge makes (find a session, type into it, press a key, read its screen, read or
 # write its topic binding, spawn, kill) goes through a SessionBackend, so the router,
 # bind and resolve code doesn't care whether the session is a tmux pane or something
-# else. TmuxBackend is the tmux implementation.
+# else. TmuxBackend and RexBackend are the implementations.
 #
 # A registry entry names its backend in "backend" and carries that backend's
-# handle: pane_id for tmux. An entry without "backend" is tmux unless it has a
-# rex_block (see backend_name).
+# handle: pane_id for tmux, rex_block for Rex. An entry without "backend" is tmux
+# unless it has a rex_block (see backend_name).
 #
 # Stdlib only; resolves on /usr/bin/python3 via PATH.
 
+import json
 import os
 import subprocess
 
@@ -26,6 +27,16 @@ TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX", "/opt/homebrew/bin/tmux")
 TMUX_SOCKET = os.environ.get("TELEGRAM_BRIDGE_TMUX_SOCKET", "default")
 TMUX_SESSION = os.environ.get("TELEGRAM_BRIDGE_TMUX_SESSION", "claude")
 PANE_OPTION = "@telegram_thread_id"
+
+
+def _default_rex_bin():
+    # launchd's PATH has no rex; ~/.local/bin/rex is the conventional link to the
+    # app bundle's CLI (Rex itself checks there over SSH, too).
+    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "rex")
+    return local if os.access(local, os.X_OK) else "rex"
+
+
+REX_BIN = os.environ.get("TELEGRAM_BRIDGE_REX") or _default_rex_bin()
 
 # Backend-neutral key names for send_key; each backend maps them to its own syntax.
 KEY_ESCAPE = "escape"
@@ -77,6 +88,17 @@ def backend_name(reg):
     if name:
         return name
     return "rex" if (reg or {}).get("rex_block") else "tmux"
+
+
+def run_spawn_script(script, target, intent, backend):
+    """Run telegram-spawn.sh for `target`, opening the session in `backend`."""
+    argv = ["/bin/bash", str(script)]
+    if intent:
+        argv += ["--intent", intent]
+    argv.append(target)
+    env = dict(os.environ)
+    env["TELEGRAM_BRIDGE_SPAWN_BACKEND"] = backend
+    return subprocess.run(argv, capture_output=True, text=True, timeout=30, env=env)
 
 
 class SessionBackend:
@@ -300,9 +322,131 @@ class TmuxBackend(SessionBackend):
         self._call("kill-window", "-t", handle)
 
     def spawn(self, script, target, intent=""):
-        argv = ["/bin/bash", str(script)]
-        if intent:
-            argv += ["--intent", intent]
-        argv.append(target)
-        return subprocess.run(argv, capture_output=True, text=True, timeout=30,
-                              env=dict(os.environ))
+        return run_spawn_script(script, target, intent, self.name)
+
+
+class RexBackend(SessionBackend):
+    """Sessions are Rex blocks on the local Rex server, driven through the `rex`
+    CLI. Rex blocks carry no user options, so the topic binding lives only in the
+    registry (rex_block). Every call passes --autostart=false: the router must never
+    start a second, empty server when the real one is down."""
+
+    name = "rex"
+    _KEYS = {KEY_ESCAPE: "esc", KEY_ENTER: "enter"}
+    # Wedge detection only reads the last few lines; capture returns the whole
+    # scrollback (no tail option), so keep just the end.
+    CAPTURE_TAIL_LINES = 60
+
+    def __init__(self, exec_=None, rex_bin=REX_BIN, ppid_of=None):
+        self.rex_bin = rex_bin
+        self._exec_override = exec_
+        self._ppid_of = ppid_of or ppid_map
+
+    def _exec(self, *args, timeout=10):
+        """CompletedProcess of `rex <args>`, or None when rex couldn't be run."""
+        if self._exec_override is not None:
+            return self._exec_override(*args)
+        try:
+            return subprocess.run([self.rex_bin, "--autostart=false", *args],
+                                  capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    @staticmethod
+    def _ok(handle):
+        # An empty -b makes rex fall back to $REX_BLOCK or the focused block, which
+        # would type into whatever the owner is looking at. Never call rex without
+        # an explicit block.
+        return bool(handle) and str(handle).startswith("block:")
+
+    def block_process(self, handle):
+        """The block's `process` method result (dict), or None when the block is
+        gone, unreachable, or the reply isn't JSON."""
+        if not self._ok(handle):
+            return None
+        proc = self._exec("block", "call", "-b", handle, "process")
+        if proc is None or proc.returncode != 0:
+            return None
+        try:
+            info = json.loads(proc.stdout or "")
+        except ValueError:
+            return None
+        return info if isinstance(info, dict) else None
+
+    def find_session(self, reg):
+        """The entry's block, only while claude_pid still runs inside it. A block
+        outlives its claude (the shell stays), and typing a nudge into a bare shell
+        would run it as a command; so, like the tmux walk, match by pid identity:
+        claude_pid must descend from the block's child process."""
+        block = reg.get("rex_block")
+        cpid = reg.get("claude_pid")
+        if not self._ok(block) or not cpid:
+            return None
+        info = self.block_process(block)
+        if not info or info.get("last_exit") is not None:
+            return None
+        root = (info.get("child") or {}).get("pid")
+        if not root:
+            return None
+        try:
+            pid = int(cpid)
+        except (TypeError, ValueError):
+            return None
+        ppid_of = self._ppid_of()
+        for _ in range(64):
+            if pid == root:
+                return block
+            nxt = ppid_of.get(pid)
+            if not nxt or nxt == pid or nxt <= 1:
+                return None
+            pid = nxt
+        return None
+
+    def send_text(self, handle, text):
+        if not self._ok(handle):
+            return
+        self._exec("send", "-b", handle, "--", text)
+        self._exec("send-key", "-b", handle, self._KEYS[KEY_ENTER])
+
+    def send_key(self, handle, key):
+        if not self._ok(handle):
+            return
+        self._exec("send-key", "-b", handle, self._KEYS.get(key, key))
+
+    def capture(self, handle):
+        if not self._ok(handle):
+            return ""
+        proc = self._exec("capture", "-b", handle, "--trim")
+        if proc is None or proc.returncode != 0:
+            return ""
+        lines = (proc.stdout or "").splitlines()
+        return "\n".join(lines[-self.CAPTURE_TAIL_LINES:]) + ("\n" if lines else "")
+
+    def describe(self, handle):
+        info = self.block_process(handle) or {}
+        fg = info.get("foreground") or {}
+        pid = (info.get("child") or {}).get("pid")
+        return fg.get("cwd") or "", str(pid) if pid else ""
+
+    def get_binding(self, handle):
+        return ""
+
+    def set_binding(self, handle, thread_id):
+        # The registry's rex_block is the binding; there is nothing to stamp.
+        return self._ok(handle)
+
+    def clear_binding(self, handle):
+        pass
+
+    def list_bindings(self):
+        return {}
+
+    def list_candidates(self):
+        return []
+
+    def spawn(self, script, target, intent=""):
+        return run_spawn_script(script, target, intent, self.name)
+
+    def kill(self, handle):
+        if self._ok(handle):
+            self._exec("block", "close", handle)

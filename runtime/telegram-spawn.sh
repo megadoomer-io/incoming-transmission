@@ -6,8 +6,8 @@
 # this stuff is worth it, you can buy me a beer in return.
 # ----------------------------------------------------------------------------
 #
-# telegram-spawn: launch a NEW Claude Code session in a detached tmux pane,
-# auto-attached to its own Telegram topic via the /telegram skill.
+# telegram-spawn: launch a NEW Claude Code session in a detached tmux pane (or a
+# Rex block), auto-attached to its own Telegram topic via the /telegram skill.
 #
 # Invoked by the router daemon's /new handler, which runs under launchd with a
 # minimal env. So this resolves absolute paths and injects exactly the env the
@@ -34,6 +34,16 @@ TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-/opt/homebrew/bin/tmux}"
 # "default" is tmux's own default socket name, matching a bare `tmux`.
 TMUX_CMD=("$TMUX_BIN" -L "${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}")
 CLAUDE_BIN="${TELEGRAM_BRIDGE_CLAUDE:-/opt/homebrew/bin/claude}"
+# Rex: the CLI (launchd's PATH has none; ~/.local/bin/rex is the usual link), an
+# optional session to open blocks in, and the wrapper that loads the ~/env
+# credential layer. A `rex run` child starts from the Rex server's environment, so
+# without the wrapper claude starts "Not logged in". Set the wrapper to "" to skip it.
+REX_BIN="${TELEGRAM_BRIDGE_REX:-}"
+if [ -z "$REX_BIN" ]; then
+    if [ -x "$HOME/.local/bin/rex" ]; then REX_BIN="$HOME/.local/bin/rex"; else REX_BIN="rex"; fi
+fi
+REX_SESSION="${TELEGRAM_BRIDGE_REX_SESSION:-}"
+REX_WRAPPER="${TELEGRAM_BRIDGE_REX_WRAPPER-$HOME/bin/with-env-layer}"
 ALIAS_FILE="${TELEGRAM_BRIDGE_DIR_ALIASES:-$HOME/.telegram-bridge/dir-aliases.json}"
 AUQ_MCP_CONFIG="${TELEGRAM_BRIDGE_AUQ_MCP_CONFIG:-$HOME/.telegram-bridge/telegram-auq-mcp.json}"
 # Persisted "always allow" rules live in ~/.telegram-bridge/spawned-allow.json and
@@ -93,8 +103,34 @@ else
     esac
 fi
 
+# Which terminal to open the session in. The router's /new passes
+# TELEGRAM_BRIDGE_SPAWN_BACKEND. A compaction rollover (--attach) stays in the
+# terminal of the session it replaces, read from that topic's registry entry.
+BACKEND="${TELEGRAM_BRIDGE_SPAWN_BACKEND:-}"
+if [ -z "$BACKEND" ] && [ -n "$ATTACH_THREAD" ]; then
+    BACKEND="$(/usr/bin/python3 - "${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}/registry/$ATTACH_THREAD.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    e = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+print(e.get("backend") or ("rex" if e.get("rex_block") else "tmux"))
+PY
+)"
+fi
+[ -n "$BACKEND" ] || BACKEND=tmux
+case "$BACKEND" in
+    tmux|rex) ;;
+    *) echo "telegram-spawn: unknown backend '$BACKEND' (tmux or rex)" >&2; exit 1 ;;
+esac
+
 [ -d "$dir" ]          || { echo "telegram-spawn: no such dir: $dir" >&2; exit 1; }
-[ -x "$TMUX_BIN" ]     || { echo "telegram-spawn: tmux not executable at $TMUX_BIN" >&2; exit 1; }
+if [ "$BACKEND" = tmux ]; then
+    [ -x "$TMUX_BIN" ] || { echo "telegram-spawn: tmux not executable at $TMUX_BIN" >&2; exit 1; }
+else
+    command -v "$REX_BIN" >/dev/null 2>&1 \
+        || { echo "telegram-spawn: rex not found at $REX_BIN (set TELEGRAM_BRIDGE_REX)" >&2; exit 1; }
+fi
 [ -x "$CLAUDE_BIN" ]   || { echo "telegram-spawn: claude not executable at $CLAUDE_BIN" >&2; exit 1; }
 [ -n "${TELEGRAM_BRIDGE_BOT_TOKEN:-}" ] || { echo "telegram-spawn: TELEGRAM_BRIDGE_BOT_TOKEN not set" >&2; exit 1; }
 
@@ -273,10 +309,18 @@ esac
 # Claude session (or by Codeman) carries Claude markers and Codeman vars that would
 # make the spawn look like a nested child; drop them. A server that isn't up yet
 # captures this process's env instead.
+# For Rex, this process's own env stands in for the server's.
+server_env() {
+    if [ "$BACKEND" = tmux ]; then
+        "${TMUX_CMD[@]}" show-environment -g 2>/dev/null || env
+    else
+        env
+    fi
+}
 ENV_UNSET=()
 while IFS= read -r v; do
     ENV_UNSET+=(-u "$v")
-done < <({ "${TMUX_CMD[@]}" show-environment -g 2>/dev/null || env; } \
+done < <(server_env \
     | grep -oE '^(CLAUDECODE|CLAUDE_[A-Z_]+|AI_AGENT|CODEMAN_[A-Z_]+)=' | tr -d = || true)
 ENV_WRAP=(
     ${ENV_UNSET[@]+"${ENV_UNSET[@]}"}
@@ -335,7 +379,31 @@ fi
 # emptiness: a non-zero rc means creation actually failed (clean up the topic we
 # created); a zero rc with an empty pane id is pathological — warn but never tear
 # down a live session.
-if "${TMUX_CMD[@]}" has-session -t "=$SHARED" 2>/dev/null; then
+PANE_ID=""
+REX_BLOCK_ID=""
+if [ "$BACKEND" = rex ]; then
+    # A block in a new, unfocused window, running the command directly (no login
+    # shell, for the same reason as the tmux pane). Keep the block id from --json:
+    # labels aren't unique, so the id is the only safe handle.
+    LAUNCH=()
+    if [ -n "$REX_WRAPPER" ] && [ -x "$REX_WRAPPER" ]; then
+        LAUNCH+=("$REX_WRAPPER")
+    fi
+    LAUNCH+=(/usr/bin/env "${ENV_WRAP[@]}" "$CLAUDE_BIN" "${CLAUDE_FLAGS[@]}" -- "$prompt")
+    REX_ARGS=(run --json --focus=false --shell=none --label "$win" -c "$dir")
+    [ -n "$REX_SESSION" ] && REX_ARGS+=(-s "$REX_SESSION")
+    set +e
+    rex_out="$("$REX_BIN" --autostart=false "${REX_ARGS[@]}" -- "${LAUNCH[@]}")"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        REX_BLOCK_ID="$(printf '%s' "$rex_out" | /usr/bin/python3 -c 'import json,sys; print((json.load(sys.stdin).get("block_ids") or [""])[0])' 2>/dev/null || true)"
+        case "$REX_BLOCK_ID" in
+            block:*) ;;
+            *) echo "telegram-spawn: rex run returned no block id: $rex_out" >&2; rc=1 ;;
+        esac
+    fi
+elif "${TMUX_CMD[@]}" has-session -t "=$SHARED" 2>/dev/null; then
     # Target "=$SHARED:" — the EXACT session, trailing colon = "pick the next
     # free window index". A bare "-t $SHARED" makes new-window target index 0,
     # which fails ("create window failed: index 0 in use") once the session
@@ -370,7 +438,7 @@ except Exception:
     pass
 PY
     fi
-    echo "telegram-spawn: tmux window/session creation failed (rc=$rc)" >&2
+    echo "telegram-spawn: $BACKEND window/session creation failed (rc=$rc)" >&2
     exit 1
 fi
 
@@ -379,7 +447,12 @@ fi
 # walk). Stamp the durable pane option; an empty pane id (pathological) just means
 # the option isn't stamped — the env-var binding above still resolves the session.
 CLAUDE_PID=""
-if [ -n "$PANE_ID" ]; then
+if [ "$BACKEND" = rex ]; then
+    # No pane option to stamp: the registry's rex_block is the binding. claude_pid
+    # is the block's child, the process the router's liveness walk anchors on.
+    CLAUDE_PID="$("$REX_BIN" --autostart=false block call -b "$REX_BLOCK_ID" process 2>/dev/null \
+        | /usr/bin/python3 -c 'import json,sys; print((json.load(sys.stdin).get("child") or {}).get("pid") or "")' 2>/dev/null || true)"
+elif [ -n "$PANE_ID" ]; then
     CLAUDE_PID="$("${TMUX_CMD[@]}" display-message -p -t "$PANE_ID" '#{pane_pid}' 2>/dev/null || true)"
     "${TMUX_CMD[@]}" set-option -p -t "$PANE_ID" @telegram_thread_id "$THREAD_ID" 2>/dev/null || true
 else
@@ -394,9 +467,9 @@ fi
 INBOX="/tmp/claude-telegram/sessions/$THREAD_ID/inbox.jsonl"
 mkdir -p "$REGISTRY_DIR" "/tmp/claude-telegram/sessions/$THREAD_ID"
 ROLLOVER=0; [ -n "$ATTACH_THREAD" ] && ROLLOVER=1
-/usr/bin/python3 - "$REGISTRY_DIR" "$THREAD_ID" "$PANE_ID" "$CLAUDE_PID" "$INBOX" "$dir" "$ROLLOVER" <<'PY' || true
+/usr/bin/python3 - "$REGISTRY_DIR" "$THREAD_ID" "$PANE_ID" "$CLAUDE_PID" "$INBOX" "$dir" "$ROLLOVER" "$BACKEND" "$REX_BLOCK_ID" <<'PY' || true
 import datetime, json, os, sys
-reg_dir, thread_id, pane_id, claude_pid, inbox, cwd, rollover = sys.argv[1:8]
+reg_dir, thread_id, pane_id, claude_pid, inbox, cwd, rollover, backend, rex_block = sys.argv[1:10]
 path = os.path.join(reg_dir, "%s.json" % thread_id)
 if rollover == "1":
     # Carry `spawned` forward from the session being replaced (default True if its
@@ -418,10 +491,17 @@ entry = {
     "context": "session attached",
     "registered_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
+if backend == "rex":
+    entry["backend"] = "rex"
+    entry["rex_block"] = rex_block
 tmp = path + ".tmp"
 with open(tmp, "w") as fh:
     json.dump(entry, fh, indent=2)
 os.replace(tmp, path)
 PY
 
-echo "telegram-spawn: launched window '$win' (pane ${PANE_ID:-?}, topic $THREAD_ID) in session $SHARED (dir: $dir)"
+if [ "$BACKEND" = rex ]; then
+    echo "telegram-spawn: launched Rex block $REX_BLOCK_ID ('$win', topic $THREAD_ID) (dir: $dir)"
+else
+    echo "telegram-spawn: launched window '$win' (pane ${PANE_ID:-?}, topic $THREAD_ID) in session $SHARED (dir: $dir)"
+fi

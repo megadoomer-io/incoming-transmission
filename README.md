@@ -133,6 +133,9 @@ compaction handoff (PAK transfer), and the Tier-2 permission round-trip.
 - Python 3 (system `/usr/bin/python3` is fine).
 - [Claude Code](https://claude.com/claude-code).
 - `tmux` (for `/new` spawns) and `uv` (only for the optional AskUserQuestion MCP).
+- Optional: Rex (the Ghostty team's multiplexer), as an alternative terminal. The
+  bridge drives Rex blocks through the `rex` CLI: delivery, wedge auto-clear, `/new`
+  with `TELEGRAM_BRIDGE_SPAWN_BACKEND=rex`, and `/telegram` inside a block.
 - A Telegram bot token (from [@BotFather](https://t.me/BotFather)) and a Telegram
   group with **topics enabled**.
 
@@ -303,6 +306,10 @@ into `~/.local/state/telegram-bridge/state.json` on first contact with the bot.
 | `TELEGRAM_BRIDGE_TMUX` / `_CLAUDE` | override tmux / claude binary paths |
 | `TELEGRAM_BRIDGE_TMUX_SOCKET` | tmux socket (`-L`) for spawned sessions and the router (default `default`); baked into the daemon at `telegram-bridge start` |
 | `TELEGRAM_BRIDGE_TMUX_SESSION` | tmux session that spawns open windows in (default `claude`); baked in the same way |
+| `TELEGRAM_BRIDGE_SPAWN_BACKEND` | where `/new` opens sessions: `tmux` (default) or `rex`; baked in the same way. A compaction rollover stays in the replaced session's terminal |
+| `TELEGRAM_BRIDGE_REX` | path to the `rex` CLI (default `~/.local/bin/rex` if present, else `rex` on `PATH`); baked in the same way |
+| `TELEGRAM_BRIDGE_REX_SESSION` | Rex session that Rex spawns open blocks in (default: Rex's own choice); baked in the same way |
+| `TELEGRAM_BRIDGE_REX_WRAPPER` | command a Rex spawn runs claude through to load the `~/env` credential layer (default `~/bin/with-env-layer` if executable; set empty to skip) |
 
 ## Daemon control
 
@@ -339,7 +346,9 @@ telegram-bridge start|stop|restart|status|log
 - **macOS only (for now).** The daemon is a launchd service and the installer
   renders a launchd plist. The Python runtime is portable; a Linux
   (systemd) service layer is a TODO.
-- **Claude Code specific.** Sessions are driven by `send-keys` into a Claude Code
+- **Rex: partial parity.** `/attach` lists only tmux panes, and the window reaper
+  is tmux-only. Bind a running Rex session with `/telegram` inside it instead.
+- **Claude Code specific.** Sessions are driven by keystrokes into a Claude Code
   TUI and rely on Claude Code skills, hooks, and MCP. This is not a generic
   LLM/agent bridge.
 - **gstack defaults (configurable).** The lifecycle hooks ship a functional default

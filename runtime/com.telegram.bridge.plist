@@ -21,6 +21,12 @@
 		<string>__TMUX_SOCKET__</string>
 		<key>TELEGRAM_BRIDGE_TMUX_SESSION</key>
 		<string>__TMUX_SESSION__</string>
+		<key>TELEGRAM_BRIDGE_SPAWN_BACKEND</key>
+		<string>__SPAWN_BACKEND__</string>
+		<key>TELEGRAM_BRIDGE_REX</key>
+		<string>__REX__</string>
+		<key>TELEGRAM_BRIDGE_REX_SESSION</key>
+		<string>__REX_SESSION__</string>
 	</dict>
 	<key>StandardOutPath</key>
 	<string>__STATE_DIR__/router.log</string>
