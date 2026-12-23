@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["truststore>=0.10"]
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -18,7 +22,7 @@
 # (The spawn script binds /new + rollover with its own inline equivalent, pre-window;
 #  it could be unified onto this module later.)
 #
-# Stdlib only; resolves on /usr/bin/python3 via PATH.
+# Stdlib only, plus truststore (via bridge_tls) when run as a script.
 
 import datetime
 import json
@@ -238,4 +242,7 @@ def _self_bind_main():
 
 if __name__ == "__main__":
     import sys
+
+    import bridge_tls
+    bridge_tls.use_os_trust_store()
     sys.exit(_self_bind_main())

@@ -39,6 +39,13 @@ TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-$(default_bin tmux)}"
 # "default" is tmux's own default socket name, matching a bare `tmux`.
 TMUX_CMD=("$TMUX_BIN" -L "${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}")
 CLAUDE_BIN="${TELEGRAM_BRIDGE_CLAUDE:-$(default_bin claude)}"
+# Every Python helper below runs through uv. The Bot API calls use py_tls, which
+# runs them through bridge_tls.py so truststore verifies against the OS trust store
+# (TLS-inspecting proxies rely on it); local JSON work uses py.
+UV_BIN="${TELEGRAM_BRIDGE_UV:-$(default_bin uv)}"
+BRIDGE_DIR="$(cd "$(dirname "$0")" && pwd)"
+py() { "$UV_BIN" run --quiet --no-project python "$@"; }
+py_tls() { "$UV_BIN" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" "$@"; }
 # Rex: the CLI (launchd's PATH has none; ~/.local/bin/rex is the usual link), an
 # optional session to open blocks in, and the wrapper that loads the ~/env
 # credential layer. A `rex run` child starts from the Rex server's environment, so
@@ -82,7 +89,7 @@ done
 
 # Resolve a short alias (e.g. "kdrift", "argo") to a full path via dir-aliases.json
 # (case-insensitive). Falls through to literal-path handling on no match.
-alias_hit="$(/usr/bin/python3 - "$ALIAS_FILE" "$raw_dir" <<'PY' 2>/dev/null
+alias_hit="$(py - "$ALIAS_FILE" "$raw_dir" <<'PY' 2>/dev/null
 import json, sys
 try:
     m = json.load(open(sys.argv[1]))
@@ -114,7 +121,7 @@ fi
 # router's /new passes TELEGRAM_BRIDGE_SPAWN_BACKEND.
 BACKEND=""
 if [ -n "$ATTACH_THREAD" ]; then
-    BACKEND="$(/usr/bin/python3 - "${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}/registry/$ATTACH_THREAD.json" <<'PY' 2>/dev/null || true
+    BACKEND="$(py - "${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}/registry/$ATTACH_THREAD.json" <<'PY' 2>/dev/null || true
 import json, sys
 try:
     e = json.load(open(sys.argv[1]))
@@ -150,7 +157,7 @@ STATE_DIR="${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}"
 REGISTRY_DIR="$STATE_DIR/registry"
 # chat_id is router-written in state.json; needed to create (and, on failure, close)
 # the forum topic.
-CHAT_ID="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["chat_id"])' "$STATE_DIR/state.json" 2>/dev/null || true)"
+CHAT_ID="$(py -c 'import json,sys; print(json.load(open(sys.argv[1]))["chat_id"])' "$STATE_DIR/state.json" 2>/dev/null || true)"
 
 if [ -n "$ATTACH_THREAD" ]; then
     THREAD_ID="$ATTACH_THREAD"          # compaction rollover: reuse the topic
@@ -161,7 +168,7 @@ else
     topic_name="$(basename "$dir")@${branch}"
     # createForumTopic with a small retry — a silent failure here would otherwise
     # leave a topicless session, so on total failure we abort the spawn instead.
-    THREAD_ID="$(/usr/bin/python3 - "$CHAT_ID" "$topic_name" <<'PY'
+    THREAD_ID="$(py_tls - "$CHAT_ID" "$topic_name" <<'PY'
 import json, os, sys, time, urllib.request
 chat, name = sys.argv[1], sys.argv[2]
 tok = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN", "")
@@ -262,7 +269,7 @@ fi
 # blocking picker has no one to answer it in a detached pane; the Telegram AUQ MCP
 # is the supported channel for asking the owner. Best-effort: a failure here just
 # means the dialog may appear (it won't break the spawn). Atomic via tmp+rename.
-/usr/bin/python3 - "$dir" <<'PY' 2>/dev/null || true
+py - "$dir" <<'PY' 2>/dev/null || true
 import json, os, sys, tempfile, pathlib
 cfg = pathlib.Path.home() / ".claude.json"
 target = sys.argv[1]
@@ -295,7 +302,10 @@ PY
 # PATH so `$(brew --prefix ...)` in an rc resolves. claude itself is still launched
 # DIRECTLY (no interactive rc in its TUI); only the PATH is borrowed. A capture
 # missing claude's directory is treated as failed and falls back to a safe default.
+# uv's directory is appended either way: the session's hooks and telegram-send.sh
+# run through it.
 CLAUDE_DIR="$(dirname "$CLAUDE_BIN")"
+UV_DIR="$(dirname "$UV_BIN")"
 FALLBACK_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 case ":$FALLBACK_PATH:" in
     *":$CLAUDE_DIR:"*) ;;
@@ -311,6 +321,10 @@ USER_PATH="$(PATH="$FALLBACK_PATH" "$CAPTURE_SHELL" "$CAPTURE_FLAGS" 'printf %s 
 case ":$USER_PATH:" in
     *":$CLAUDE_DIR:"*) ;;
     *) USER_PATH="$FALLBACK_PATH" ;;
+esac
+case ":$USER_PATH:" in
+    *":$UV_DIR:"*) ;;
+    *) USER_PATH="$USER_PATH:$UV_DIR" ;;
 esac
 
 # Env injected into the spawned claude, passed via a `/usr/bin/env KEY=VAL ...`
@@ -349,6 +363,7 @@ ENV_WRAP=(
     # before the pane option is observable. The pane option (stamped below) is the
     # durable record; this env var closes the spawn-startup race.
     "TELEGRAM_BRIDGE_THREAD_ID=$THREAD_ID"
+    "TELEGRAM_BRIDGE_UV=$UV_BIN"
     "HOME=$HOME"
 )
 
@@ -419,7 +434,7 @@ if [ "$BACKEND" = rex ]; then
     rc=$?
     set -e
     if [ "$rc" -eq 0 ]; then
-        REX_BLOCK_ID="$(printf '%s' "$rex_out" | /usr/bin/python3 -c 'import json,sys; print((json.load(sys.stdin).get("block_ids") or [""])[0])' 2>/dev/null || true)"
+        REX_BLOCK_ID="$(printf '%s' "$rex_out" | py -c 'import json,sys; print((json.load(sys.stdin).get("block_ids") or [""])[0])' 2>/dev/null || true)"
         case "$REX_BLOCK_ID" in
             block:*) ;;
             *) echo "telegram-spawn: rex run returned no block id: $rex_out" >&2; rc=1 ;;
@@ -447,7 +462,7 @@ if [ "$rc" -ne 0 ]; then
     # Creation failed. Close the topic WE just created (not a rollover reuse) so a
     # failed spawn doesn't leak an orphan topic.
     if [ -z "$ATTACH_THREAD" ] && [ -n "$CHAT_ID" ]; then
-        /usr/bin/python3 - "$CHAT_ID" "$THREAD_ID" <<'PY' || true
+        py_tls - "$CHAT_ID" "$THREAD_ID" <<'PY' || true
 import json, os, sys, urllib.request
 chat, thread = sys.argv[1], sys.argv[2]
 tok = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN", "")
@@ -475,7 +490,7 @@ if [ "$BACKEND" = rex ]; then
     # The child may not be forked yet when rex run returns; poll briefly.
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         CLAUDE_PID="$("$REX_BIN" --autostart=false block call -b "$REX_BLOCK_ID" process 2>/dev/null \
-            | /usr/bin/python3 -c 'import json,sys; print((json.load(sys.stdin).get("child") or {}).get("pid") or "")' 2>/dev/null || true)"
+            | py -c 'import json,sys; print((json.load(sys.stdin).get("child") or {}).get("pid") or "")' 2>/dev/null || true)"
         [ -n "$CLAUDE_PID" ] && break
         sleep 0.5
     done
@@ -495,7 +510,7 @@ fi
 INBOX="/tmp/claude-telegram/sessions/$THREAD_ID/inbox.jsonl"
 mkdir -p "$REGISTRY_DIR" "/tmp/claude-telegram/sessions/$THREAD_ID"
 ROLLOVER=0; [ -n "$ATTACH_THREAD" ] && ROLLOVER=1
-/usr/bin/python3 - "$REGISTRY_DIR" "$THREAD_ID" "$PANE_ID" "$CLAUDE_PID" "$INBOX" "$dir" "$ROLLOVER" "$BACKEND" "$REX_BLOCK_ID" <<'PY' || true
+py - "$REGISTRY_DIR" "$THREAD_ID" "$PANE_ID" "$CLAUDE_PID" "$INBOX" "$dir" "$ROLLOVER" "$BACKEND" "$REX_BLOCK_ID" <<'PY' || true
 import datetime, json, os, sys
 reg_dir, thread_id, pane_id, claude_pid, inbox, cwd, rollover, backend, rex_block = sys.argv[1:10]
 path = os.path.join(reg_dir, "%s.json" % thread_id)

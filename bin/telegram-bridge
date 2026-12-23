@@ -18,6 +18,60 @@ LOG_FILE="$STATE_DIR/router.log"
 # state.json — the numeric user id is captured on first contact.
 ALLOWED_USERNAME="${TELEGRAM_BRIDGE_ALLOWED_USERNAME:-}"
 
+# Absolute path to an executable for the unit: the env override, else PATH.
+# Empty when that isn't an absolute executable path, since the runtime rejects
+# anything else.
+resolve_bin() {
+    local override="$1" name="$2" bin
+    if [ -n "$override" ]; then bin="$override"; else bin="$(command -v "$name" || true)"; fi
+    case "$bin" in
+        /*) [ -x "$bin" ] && echo "$bin" ;;
+    esac
+    return 0
+}
+
+# uv runs every bridge Python entry point. The daemon gets an absolute path
+# because launchd and systemd start it with a minimal PATH. An asdf shim needs
+# `asdf` on PATH, which the daemon lacks, so a shim found on PATH is resolved to
+# the binary it runs.
+uv_bin() {
+    local bin c real
+    bin="$(resolve_bin "${TELEGRAM_BRIDGE_UV:-}" uv)"
+    if [ -z "$bin" ] && [ -z "${TELEGRAM_BRIDGE_UV:-}" ]; then
+        for c in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv "$HOME/.cargo/bin/uv"; do
+            [ -x "$c" ] && { bin="$c"; break; }
+        done
+    fi
+    if [ -z "${TELEGRAM_BRIDGE_UV:-}" ] && [[ "$bin" == */shims/uv ]] && command -v asdf >/dev/null; then
+        real="$(asdf which uv 2>/dev/null || true)"
+        [ -n "$real" ] && [ -x "$real" ] && bin="$real"
+    fi
+    echo "$bin"
+}
+
+require_uv() {
+    UV_BIN="$(uv_bin)"
+    if [ -z "$UV_BIN" ]; then
+        echo "Error: uv not found (on PATH, or TELEGRAM_BRIDGE_UV isn't an absolute executable path)." >&2
+        echo "Install it from https://docs.astral.sh/uv/ ; the router and hooks run through it." >&2
+        return 1
+    fi
+    # The daemon's PATH is minimal; a uv that only works from a login shell would
+    # crash-loop the router.
+    if ! env -i HOME="$HOME" PATH=/usr/bin:/bin "$UV_BIN" --version >/dev/null 2>&1; then
+        echo "Error: $UV_BIN doesn't run with a minimal PATH (an asdf or other shim?)." >&2
+        echo "Set TELEGRAM_BRIDGE_UV to the uv binary itself." >&2
+        return 1
+    fi
+}
+
+py() {
+    local uv
+    uv="$(uv_bin)"
+    [ -n "$uv" ] || return 1
+    "$uv" run --quiet --no-project python "$@"
+}
+
 seed_state() {
     mkdir -p "$STATE_DIR"
     if [ ! -f "$STATE_FILE" ]; then
@@ -31,7 +85,7 @@ seed_state() {
 # Read a top-level string field from state.json ("" if missing/null/unreadable).
 state_field() {
     [ -f "$STATE_FILE" ] || { echo ""; return; }
-    /usr/bin/python3 - "$STATE_FILE" "$1" <<'PY' 2>/dev/null || echo ""
+    py - "$STATE_FILE" "$1" <<'PY' 2>/dev/null || echo ""
 import json, sys
 try:
     v = json.load(open(sys.argv[1])).get(sys.argv[2])
@@ -78,6 +132,8 @@ cmd_start() {
         return 1
     fi
 
+    require_uv || return 1
+
     # Lock check before seeding: a refused start must not leave a state.json with
     # a null owner that a later start would keep.
     require_owner_lock || return 1
@@ -86,6 +142,7 @@ cmd_start() {
     sed -e "s|__HOME__|$HOME|g" \
         -e "s|__STATE_DIR__|$STATE_DIR|g" \
         -e "s|__TOKEN__|$token|g" \
+        -e "s|__UV__|$UV_BIN|g" \
         -e "s|__TMUX_SOCKET__|${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}|g" \
         -e "s|__TMUX_SESSION__|${TELEGRAM_BRIDGE_TMUX_SESSION:-claude}|g" \
         -e "s|__SPAWN_BACKEND__|${TELEGRAM_BRIDGE_SPAWN_BACKEND:-tmux}|g" \
@@ -139,7 +196,7 @@ cmd_status() {
 print_state() {
     if [ -f "$STATE_FILE" ]; then
         echo "State: $STATE_FILE"
-        /usr/bin/python3 - "$STATE_FILE" <<'PY' 2>/dev/null || cat "$STATE_FILE"
+        py - "$STATE_FILE" <<'PY' 2>/dev/null || cat "$STATE_FILE"
 import json, sys
 s = json.load(open(sys.argv[1]))
 print("  owner:   @{} (id {})".format(s.get("allowed_username"), s.get("allowed_user_id")))
@@ -175,18 +232,6 @@ unit_active() {
 # between Restart= attempts, or stopped by hand), so stop still cleans it up.
 unit_loaded() {
     [ -f "$UNIT_DEST" ] || unit_active
-}
-
-# Absolute path to an executable for the unit: the env override, else PATH.
-# Empty when that isn't an absolute executable path, since the runtime rejects
-# anything else.
-resolve_bin() {
-    local override="$1" name="$2" bin
-    if [ -n "$override" ]; then bin="$override"; else bin="$(command -v "$name" || true)"; fi
-    case "$bin" in
-        /*) [ -x "$bin" ] && echo "$bin" ;;
-    esac
-    return 0
 }
 
 # The env file is the token's source of truth on Linux (the alert hook reads it
@@ -227,6 +272,7 @@ cmd_start_systemd() {
         return 1
     fi
 
+    require_uv || return 1
     require_owner_lock || return 1
     seed_state
 
@@ -258,6 +304,7 @@ cmd_start_systemd() {
         -e "s|__REX_WRAPPER__|${TELEGRAM_BRIDGE_REX_WRAPPER-$HOME/bin/with-env-layer}|g" \
         -e "s|__TMUX_BIN__|$tmux_bin|g" \
         -e "s|__CLAUDE_BIN__|$claude_bin|g" \
+        -e "s|__UV__|$UV_BIN|g" \
         "$UNIT_SOURCE" > "$UNIT_DEST"
 
     systemctl --user daemon-reload

@@ -15,6 +15,11 @@ chat_id="${1:?usage: telegram-send.sh <chat_id> <thread_id|-> <text>}"
 thread_id="${2:?usage: telegram-send.sh <chat_id> <thread_id|-> <text>}"
 text="${3:?usage: telegram-send.sh <chat_id> <thread_id|-> <text>}"
 
+# bridge_tls.py runs the Python below with truststore active, so HTTPS verifies
+# against the OS trust store (TLS inspection proxies add their root CA there).
+UV="${TELEGRAM_BRIDGE_UV:-uv}"
+BRIDGE_DIR="$(cd "$(dirname "$0")" && pwd)"
+
 api="https://api.telegram.org/bot${TELEGRAM_BRIDGE_BOT_TOKEN}/sendMessage"
 # Same message_id -> topic index the router reads to route emoji reactions back
 # to the right session (a message_reaction update carries no thread id).
@@ -22,7 +27,7 @@ state_dir="${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}"
 
 # Chunk into <=4000-char pieces and POST each as JSON (json.dumps handles escaping).
 TG_CHAT="$chat_id" TG_THREAD="$thread_id" TG_API="$api" TG_STATE_DIR="$state_dir" \
-python3 - "$text" <<'PY'
+"$UV" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" - "$text" <<'PY'
 import json, os, sys, urllib.request, urllib.error
 
 text = sys.argv[1]

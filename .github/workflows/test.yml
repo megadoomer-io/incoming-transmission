@@ -1,8 +1,8 @@
 name: Tests
 
 # Runs the dev test suite (shell-syntax checks + pytest) on every PR and on
-# pushes to main. The bridge runtime is stdlib-only; the only dependency CI
-# needs is uv, which provisions Python (>=3.9 per pyproject) and the dev-group
+# pushes to main. The bridge runtime runs through uv; the only dependency CI
+# needs is uv, which provisions Python (>=3.10 per pyproject) and the dev-group
 # pytest from uv.lock. Mirrors `make test` exactly so local and CI agree.
 
 on:

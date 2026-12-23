@@ -6,7 +6,10 @@
 	<string>com.telegram.bridge</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/python3</string>
+		<string>__UV__</string>
+		<string>run</string>
+		<string>--script</string>
+		<string>--quiet</string>
 		<string>__HOME__/.telegram-bridge/telegram-router.py</string>
 	</array>
 	<key>RunAtLoad</key>
@@ -17,6 +20,8 @@
 	<dict>
 		<key>TELEGRAM_BRIDGE_BOT_TOKEN</key>
 		<string>__TOKEN__</string>
+		<key>TELEGRAM_BRIDGE_UV</key>
+		<string>__UV__</string>
 		<key>TELEGRAM_BRIDGE_TMUX_SOCKET</key>
 		<string>__TMUX_SOCKET__</string>
 		<key>TELEGRAM_BRIDGE_TMUX_SESSION</key>

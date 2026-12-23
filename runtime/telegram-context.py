@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -40,8 +44,7 @@
 #   telegram-context.py --transcript PATH --thread THREAD_ID
 #                       [--sessions-root /tmp/claude-telegram/sessions]
 #
-# Stdlib only; targets /usr/bin/python3 so it runs anywhere the other bridge
-# scripts do. Exits non-zero (without clobbering a prior good status.json) when
+# Stdlib only; the router runs it under its own interpreter. Exits non-zero (without clobbering a prior good status.json) when
 # the transcript has no usable usage block yet.
 
 import argparse

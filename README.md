@@ -15,12 +15,13 @@ messages), not a throwaway subagent. The session keeps all its working memory.
 This is an [Invader Zim](https://en.wikipedia.org/wiki/Invader_Zim)-themed
 extraction of a personal tool, published under the **megadoomer** brand (itself a
 Zim reference — the Megadoomer is the giant mech the Tallest hand Zim). The core
-runtime is pure Python stdlib + the Telegram Bot API — no third-party packages.
-The one exception is the **optional** AskUserQuestion MCP server
-(`telegram-auq-mcp.py`), which needs the `mcp` package and runs via
-[`uv`](https://docs.astral.sh/uv/); you only need it if you spawn unattended
-sessions with `/new` and want them to ask you questions on the phone. Everything
-else — router, hooks, poll loop, wedge auto-clear — is stdlib-only.
+runtime is Python stdlib + the Telegram Bot API, run through
+[`uv`](https://docs.astral.sh/uv/). Its one shared third-party package is
+[`truststore`](https://truststore.readthedocs.io/), so HTTPS verifies against the OS
+trust store (see [TLS and the OS trust store](#tls-and-the-os-trust-store)). The
+**optional** AskUserQuestion MCP server (`telegram-auq-mcp.py`) also needs the `mcp`
+package; you only need it if you spawn unattended sessions with `/new` and want them
+to ask you questions on the phone.
 
 > ## ⚠️ Status: early release
 >
@@ -129,9 +130,10 @@ compaction handoff (PAK transfer), and the Tier-2 permission round-trip.
 ## Requirements
 
 - macOS (launchd) or Linux (a `systemd --user` unit; see [Linux](#linux-systemd---user)).
-- Python 3 (system `/usr/bin/python3` is fine).
+- [`uv`](https://docs.astral.sh/uv/). Every bridge Python script (router, hooks,
+  helpers) runs through it, and uv provides Python 3.10+ and `truststore`.
 - [Claude Code](https://claude.com/claude-code).
-- `tmux` (for `/new` spawns) and `uv` (only for the optional AskUserQuestion MCP).
+- `tmux` (for `/new` spawns).
 - Optional: Rex (the Ghostty team's multiplexer), as an alternative terminal. The
   bridge drives Rex blocks through the `rex` CLI: delivery, wedge auto-clear, `/new`
   with `TELEGRAM_BRIDGE_SPAWN_BACKEND=rex`, and `/telegram` inside a block.
@@ -180,9 +182,59 @@ On Linux, `telegram-bridge start` renders a `systemd --user` unit into
   from your shell's `PATH` and bakes them into the unit (`TELEGRAM_BRIDGE_TMUX` /
   `TELEGRAM_BRIDGE_CLAUDE` override). It refuses to start without `claude`, and
   without `tmux` unless the spawn backend is `rex`.
+- **uv.** The unit runs the router as `<uv> run --script`, with uv resolved the same
+  way (`TELEGRAM_BRIDGE_UV` overrides; otherwise `PATH`, then `~/.local/bin`,
+  `/opt/homebrew/bin` and `~/.cargo/bin`). `start` refuses to run without it.
 - Logs go to the same `~/.local/state/telegram-bridge/router.log`
   (`telegram-bridge log`); `journalctl --user -u telegram-bridge` shows unit
   start/stop events.
+
+### TLS and the OS trust store
+
+Each Python entry point is a [PEP 723](https://peps.python.org/pep-0723/) script
+run by `uv run --script` (directly from the shebang, or through the hook launcher
+below) and calls `truststore.inject_into_ssl()` before
+any HTTPS request (`runtime/bridge_tls.py`); the shell helpers run their Python
+through `bridge_tls.py` run as a locked script (`uv run --script bridge_tls.py - ARGS`). Without that, whichever Python comes first on
+`PATH` decides which CAs are trusted: python.org and uv-managed builds don't read the
+macOS keychain, so behind a TLS-inspecting proxy they fail with `self-signed
+certificate in certificate chain`. truststore uses the macOS Security framework,
+the Windows cert store, or the distro CA bundle on Linux.
+
+Hooks and helpers find uv on the `PATH` of the Claude Code session that runs them.
+The router gets an absolute path baked into its launchd plist or systemd unit at
+`telegram-bridge start`, and passes it to `telegram-spawn.sh` as
+`TELEGRAM_BRIDGE_UV`; spawned sessions get uv's directory on their `PATH` and the
+same variable. `start` resolves an asdf shim to the binary behind it and refuses a
+uv that doesn't run with a minimal `PATH`. Re-run `telegram-bridge restart` after
+moving or upgrading uv.
+
+Each script with dependencies has a lockfile beside it (`<script>.py.lock`, from
+`uv lock --script`). Without one, uv revalidates PyPI's index whenever its HTTP
+cache entry has gone stale, so a hook would stall for about 10s, then fail, any time
+PyPI is unreachable. With the lock and a warm cache, uv runs without touching the
+network. `install.sh` builds the environments up front; re-run it after clearing
+uv's cache. A warm run adds about 0.1s of startup per hook call. After changing a
+script's inline metadata, re-run `uv lock --script <script>` (the test suite checks
+that every lock is current).
+
+### Hook launcher
+
+The Claude Code hooks (`telegram-permission-hook.py`, `telegram-alert.py`,
+`telegram-self-register.py`, `telegram-askuserquestion-hook.py`) start with
+`#!/bin/sh`. Their first lines are a shell launcher that Python reads as a string
+literal: sh runs `uv run --script` on the same file and exits 0 whatever happens.
+uv exits 2 when it can't resolve a script's packages (no network, a cleared cache),
+and Claude Code reads exit 2 from a PreToolUse hook as "block" and from a Stop hook
+as "keep going". Through the launcher the hook makes no decision instead, so Claude
+falls back to its normal permission prompt. The launcher also covers uv missing from
+`PATH`. One exception: a `/new` spawn runs in `dontAsk` mode with no prompt to fall
+back to, so there (`TELEGRAM_BRIDGE_SPAWNED` set) the permission hook denies the call
+when it can't start or hits an error, rather than letting it through. The launcher forwards SIGTERM, SIGINT and
+SIGHUP to uv, so a hook Claude Code cancels doesn't linger, and it is a single brace
+group that sh reads in full before starting uv. uv reads the file again itself, so
+replace a hook by rename (`install.sh` does), not with an in-place `cp`. Register the hook files by path as before; nothing changes in
+`settings.json`.
 
 ## Claude Code wiring
 

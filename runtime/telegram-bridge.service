@@ -14,7 +14,7 @@ Description=incoming-transmission Telegram bridge router
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 __HOME__/.telegram-bridge/telegram-router.py
+ExecStart=__UV__ run --script --quiet __HOME__/.telegram-bridge/telegram-router.py
 # The bot token lives here (mode 0600), not in the unit.
 EnvironmentFile=__HOME__/.telegram-bridge/bridge.env
 Environment="TELEGRAM_BRIDGE_TMUX_SOCKET=__TMUX_SOCKET__"
@@ -26,6 +26,7 @@ Environment="TELEGRAM_BRIDGE_REX_WRAPPER=__REX_WRAPPER__"
 # Resolved at start: the unit PATH is minimal and has no ~/.local/bin.
 Environment="TELEGRAM_BRIDGE_TMUX=__TMUX_BIN__"
 Environment="TELEGRAM_BRIDGE_CLAUDE=__CLAUDE_BIN__"
+Environment="TELEGRAM_BRIDGE_UV=__UV__"
 # Never start a stray Rex server; the bridge only talks to one that is running.
 Environment="REX_AUTOSTART=0"
 Restart=always

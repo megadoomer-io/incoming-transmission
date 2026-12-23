@@ -26,6 +26,10 @@ else
     UV_FALLBACK=/opt/homebrew/bin/uv
 fi
 UV_BIN="${INCOMING_TRANSMISSION_UV:-$(command -v uv || echo "$UV_FALLBACK")}"
+if [ ! -x "$UV_BIN" ]; then
+    echo "WARNING: uv not found at $UV_BIN. The router, hooks and helpers all run" >&2
+    echo "         through uv; install it (https://docs.astral.sh/uv/) before starting." >&2
+fi
 
 echo "incoming-transmission installer"
 echo "  repo:   $REPO_DIR"
@@ -35,6 +39,15 @@ echo "  state:  $STATE_DIR"
 echo
 
 mkdir -p "$PREFIX" "$BIN_DIR" "$STATE_DIR"
+
+# Replace a file by rename, so a hook that is running keeps reading the old copy
+# (a plain cp rewrites it in place under the reader).
+install_file() {
+    local src="$1" dest="$2" mode="${3:-}"
+    cp "$src" "$dest.tmp.$$"
+    [ -n "$mode" ] && chmod "$mode" "$dest.tmp.$$"
+    mv -f "$dest.tmp.$$" "$dest"
+}
 
 # 1. Runtime code + configs (everything except *.template / *.example and the
 #    lifecycle/ subdir, which is seeded separately below). The examples are seeded
@@ -48,7 +61,10 @@ for f in "$REPO_DIR"/runtime/*; do
         com.telegram.bridge.plist) [ "$OS" = "Linux" ] && continue ;;
         telegram-bridge.service) [ "$OS" = "Linux" ] || continue ;;
     esac
-    cp "$f" "$PREFIX/$base"
+    case "$base" in
+        *.sh|*.py) install_file "$f" "$PREFIX/$base" +x ;;
+        *) install_file "$f" "$PREFIX/$base" ;;
+    esac
     echo "installed $PREFIX/$base"
 done
 
@@ -60,6 +76,17 @@ for s in "$PREFIX"/*.sh "$PREFIX"/*.py; do
     [ -f "$s" ] && chmod +x "$s"
 done
 echo "chmod +x runtime scripts in $PREFIX"
+
+# 1c. Pre-build each script's uv environment so a hook never has to resolve
+#     packages on its first run: a resolve that fails (no network, cold cache)
+#     makes uv exit 2, which Claude Code reads as "block" from a PreToolUse hook.
+if [ -x "$UV_BIN" ]; then
+    for s in "$PREFIX"/*.py; do
+        grep -q '^# /// script' "$s" || continue
+        "$UV_BIN" sync --quiet --script "$s" || echo "WARNING: uv couldn't prepare $s" >&2
+    done
+    echo "prepared uv script environments"
+fi
 
 # 2. Render the MCP config from its template (path + uv binary are absolute).
 sed -e "s|__HOME__|$HOME|g" -e "s|__UV__|$UV_BIN|g" \
@@ -113,11 +140,9 @@ for h in style start save end; do
 done
 
 # 4. Control CLI + SessionStart hook.
-cp "$REPO_DIR/bin/telegram-bridge" "$BIN_DIR/telegram-bridge"
-chmod +x "$BIN_DIR/telegram-bridge"
+install_file "$REPO_DIR/bin/telegram-bridge" "$BIN_DIR/telegram-bridge" +x
 echo "installed $BIN_DIR/telegram-bridge"
-cp "$REPO_DIR/hooks/telegram-self-register.py" "$PREFIX/telegram-self-register.py"
-chmod +x "$PREFIX/telegram-self-register.py"
+install_file "$REPO_DIR/hooks/telegram-self-register.py" "$PREFIX/telegram-self-register.py" +x
 echo "installed $PREFIX/telegram-self-register.py"
 
 cat <<EOF

@@ -1,11 +1,11 @@
-# Dev tooling only. The bridge RUNTIME (runtime/*.py) is deliberately stdlib-only,
-# zero-dependency, and resolves on /usr/bin/python3 — nothing here is required to run
-# the bridge. pytest is a development dependency for the test suite (`make test`).
+# Dev tooling only. The bridge RUNTIME (runtime/*.py) is stdlib plus truststore, each
+# script declaring its own deps inline (PEP 723) for `uv run --script`; nothing here is
+# required to run the bridge. pytest is a development dependency for `make test`.
 [project]
 name = "incoming-transmission"
 version = "0.0.0"
 description = "Telegram <-> Claude Code bridge (dev metadata for the test suite only)"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 
 [dependency-groups]
 dev = ["pytest>=8"]

@@ -84,12 +84,12 @@ normally done **for you**, programmatically (off the LLM), by the spawn script
 you're already bound; only self-bind as a legacy fallback.
 
 ```bash
-CHAT_ID=$(python3 -c "import json;print(json.load(open('$HOME/.local/state/telegram-bridge/state.json'))['chat_id'])")
+CHAT_ID=$(uv run --quiet --no-project python -c "import json;print(json.load(open('$HOME/.local/state/telegram-bridge/state.json'))['chat_id'])")
 # Already bound? The shared resolver checks the pane option (authoritative; set for
 # spawns AND adopts), or in a Rex block outside tmux the registry entry for
 # $REX_BLOCK, then the TELEGRAM_BRIDGE_THREAD_ID env var (set by the spawn before the
 # pane option is observable). It prints the thread id, or nothing when unbound.
-THREAD_ID="$(python3 ~/.telegram-bridge/bridge_resolve.py --thread-id 2>/dev/null || true)"
+THREAD_ID="$(~/.telegram-bridge/bridge_resolve.py --thread-id 2>/dev/null || true)"
 ```
 
 **If `THREAD_ID` is set, you are already bound** (the spawn or router did it).
@@ -108,7 +108,7 @@ same `bind_pane` the router's `/attach` uses, so there's no LLM-run topic creati
 or registry heredoc. It prints the new thread id to stdout:
 
 ```bash
-THREAD_ID="$(python3 ~/.telegram-bridge/bridge_bind.py)" || true
+THREAD_ID="$(~/.telegram-bridge/bridge_bind.py)" || true
 [ -n "$THREAD_ID" ] || { echo "bind failed (not in a tmux pane or Rex block, or the bridge has no chat_id yet) — use /new or /attach instead" >&2; exit 1; }
 INBOX="/tmp/claude-telegram/sessions/$THREAD_ID/inbox.jsonl"
 ```

@@ -1,7 +1,10 @@
-#!/usr/bin/env -S uv run --quiet
+#!/usr/bin/env -S uv run --script --quiet
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["mcp>=1.2.0,<2"]  # 2.x renamed FastMCP (2026-10)
+# dependencies = [
+#   "mcp>=1.2.0,<2",  # 2.x renamed FastMCP (2026-10)
+#   "truststore>=0.10",
+# ]
 # ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
@@ -315,4 +318,6 @@ def AskUserQuestion(questions: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
+    import bridge_tls
+    bridge_tls.use_os_trust_store()
     mcp.run()

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -16,7 +15,7 @@
 # handle: pane_id for tmux, rex_block for Rex. An entry without "backend" is tmux
 # unless it has a rex_block (see backend_name).
 #
-# Stdlib only; resolves on /usr/bin/python3 via PATH.
+# Stdlib only; imported by the uv-run entry points beside it.
 
 import json
 import os

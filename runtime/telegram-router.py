@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["truststore>=0.10"]
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -21,7 +25,8 @@
 #   registry/<thread>.json  ownership records written by the /telegram skill
 # Inboxes (ephemeral):      /tmp/claude-telegram/sessions/<thread>/inbox.jsonl
 #
-# Stdlib only, targets /usr/bin/python3 (3.9) so launchd needs no PATH/uv.
+# Stdlib only, plus truststore (via bridge_tls) for HTTPS. launchd/systemd run it
+# with an absolute uv path (see the plist/unit templates).
 
 import json
 import os
@@ -2791,4 +2796,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import bridge_tls
+    bridge_tls.use_os_trust_store()
     main()
