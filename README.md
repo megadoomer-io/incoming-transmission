@@ -149,13 +149,13 @@ cd incoming-transmission
 `install.sh` lays the runtime into `~/.telegram-bridge`, the control CLI into
 `~/.local/bin`, and renders the MCP config. It does **not** start the daemon or
 edit your Claude Code settings — it prints the exact next steps. Then follow the
-Printed checklist (bot token, username, `telegram-bridge start`, bootstrap message,
+printed checklist (bot token, username, `telegram-bridge start`, bootstrap message,
 Claude Code wiring).
 
 ### Linux (systemd --user)
 
 On Linux, `telegram-bridge start` renders a `systemd --user` unit into
-`${XDG_CONFIG_HOME:-~/.config}/systemd/user/telegram-bridge.service` and enables it;
+`~/.config/systemd/user/telegram-bridge.service` and enables it;
 `stop` disables and removes it. macOS is unchanged (launchd plist).
 
 - **User unit, not a system unit.** A system unit has no `XDG_RUNTIME_DIR`, so the
@@ -175,9 +175,11 @@ On Linux, `telegram-bridge start` renders a `systemd --user` unit into
   so a token exported for another host's bot can't leak into this host's unit.
 - **One bot per host.** A bot has a single `getUpdates` reader, so a second bridge
   instance needs its own bot token and its own forum group.
-- **Binaries.** `start` resolves `tmux` and `claude` from your shell's `PATH` and
-  bakes them into the unit (`TELEGRAM_BRIDGE_TMUX` / `TELEGRAM_BRIDGE_CLAUDE`
-  override), since the runtime defaults are Homebrew paths.
+- **Binaries.** The runtime looks for `tmux` and `claude` under `/opt/homebrew/bin`
+  first, then on `PATH`. A systemd unit's `PATH` is minimal, so `start` resolves both
+  from your shell's `PATH` and bakes them into the unit (`TELEGRAM_BRIDGE_TMUX` /
+  `TELEGRAM_BRIDGE_CLAUDE` override). It refuses to start without `claude`, and
+  without `tmux` unless the spawn backend is `rex`.
 - Logs go to the same `~/.local/state/telegram-bridge/router.log`
   (`telegram-bridge log`); `journalctl --user -u telegram-bridge` shows unit
   start/stop events.
@@ -401,8 +403,7 @@ The same commands drive launchd on macOS and `systemctl --user` on Linux.
   packaged `install.sh` and wiring steps are newly extracted and not yet run from a
   clean clone by a third party. See the status banner up top.
 - **Linux is newer.** The `systemd --user` layer is tested against stubbed
-  `systemctl` only; the first real run is on a Linux host. `/new` spawns on Linux
-  still assume a zsh login shell and Homebrew paths when they capture `PATH`.
+  `systemctl` only; the first real run is on a Linux host.
 - **Rex: partial parity.** `/attach` lists only tmux panes, and the window reaper
   is tmux-only. Bind a running Rex session with `/telegram` inside it instead.
 - **Claude Code specific.** Sessions are driven by keystrokes into a Claude Code

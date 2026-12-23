@@ -43,6 +43,8 @@ def env(tmp_path):
           'case "$*" in\n'
           '  *is-active*) [ -f "{m}" ] ;;\n'
           '  *"show -p MainPID"*) echo 4242 ;;\n'
+          '  *"show -p ActiveState"*) echo activating ;;\n'
+          '  *"show -p SubState"*) echo auto-restart ;;\n'
           '  *"enable --now"*) touch "{m}" ;;\n'
           '  *"disable --now"*) rm -f "{m}" ;;\n'
           'esac\n'.format(c=calls, m=tmp_path / "active"))
@@ -58,6 +60,13 @@ def env(tmp_path):
 
 def _os(env, name):
     _fake(env["bin"], "uname", "echo {}\n".format(name))
+
+
+def _bare_path(env):
+    """PATH with the fakes but none of this machine's own tmux/claude."""
+    for name in ("tmux", "claude"):
+        (env["bin"] / name).unlink()
+    return "{}:/usr/bin:/bin".format(env["bin"])
 
 
 def _run(env, *args, **extra):
@@ -159,3 +168,64 @@ def test_darwin_still_uses_launchctl(env):
     assert r.returncode == 0, r.stderr
     assert "Status: stopped" in r.stdout
     assert _calls(env) == ["launchctl list com.telegram.bridge"]
+
+
+def test_linux_start_after_manual_stop_reenables(env):
+    _os(env, "Linux")
+    assert _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN).returncode == 0
+    (env["tmp"] / "active").unlink()  # `systemctl --user stop` by hand
+    r = _run(env, "start")
+    assert r.returncode == 0, r.stderr
+    assert "already running" not in r.stdout
+    assert _calls(env)[-1] == "systemctl --user enable --now telegram-bridge.service"
+
+
+def test_linux_refused_start_does_not_seed_env_file(env):
+    _os(env, "Linux")
+    e = dict(env["env"])
+    del e["TELEGRAM_BRIDGE_ALLOWED_USERNAME"]
+    r = subprocess.run([str(CLI), "start"], env=dict(e, TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN),
+                       text=True, capture_output=True, timeout=30)
+    assert r.returncode != 0 and "no owner lock" in r.stderr
+    assert not (env["home"] / ".telegram-bridge" / "bridge.env").exists()
+
+
+def test_linux_start_fails_without_claude(env):
+    _os(env, "Linux")
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, PATH=_bare_path(env))
+    assert r.returncode != 0
+    assert "claude not found" in r.stderr
+    assert not _unit_dest(env).exists()
+
+
+def test_linux_start_fails_without_tmux_on_tmux_backend(env):
+    _os(env, "Linux")
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, PATH=_bare_path(env),
+             TELEGRAM_BRIDGE_CLAUDE="/opt/claude")
+    assert r.returncode != 0
+    assert "tmux not found" in r.stderr
+    assert not _unit_dest(env).exists()
+
+
+def test_linux_start_warns_without_tmux_on_rex_backend(env):
+    _os(env, "Linux")
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, PATH=_bare_path(env),
+             TELEGRAM_BRIDGE_CLAUDE="/opt/claude", TELEGRAM_BRIDGE_SPAWN_BACKEND="rex")
+    assert r.returncode == 0, r.stderr
+    assert "WARNING: tmux not found" in r.stderr
+    assert 'Environment="TELEGRAM_BRIDGE_CLAUDE=/opt/claude"' in _unit_dest(env).read_text()
+
+
+def test_linux_unit_dir_ignores_xdg_config_home(env):
+    _os(env, "Linux")
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN,
+             XDG_CONFIG_HOME=str(env["tmp"] / "xdg"))
+    assert r.returncode == 0, r.stderr
+    assert _unit_dest(env).exists()
+
+
+def test_linux_status_shows_crash_loop_state(env):
+    _os(env, "Linux")
+    r = _run(env, "status")
+    assert r.returncode == 0, r.stderr
+    assert "Status: stopped (activating/auto-restart)" in r.stdout

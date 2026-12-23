@@ -20,9 +20,18 @@
 
 import json
 import os
+import shutil
 import subprocess
 
-TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX", "/opt/homebrew/bin/tmux")
+
+def _default_tmux_bin():
+    brew = "/opt/homebrew/bin/tmux"
+    if os.access(brew, os.X_OK):
+        return brew
+    return shutil.which("tmux") or brew
+
+
+TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX") or _default_tmux_bin()
 # tmux's default socket is named "default", so `-L default` matches a bare `tmux`.
 TMUX_SOCKET = os.environ.get("TELEGRAM_BRIDGE_TMUX_SOCKET", "default")
 TMUX_SESSION = os.environ.get("TELEGRAM_BRIDGE_TMUX_SESSION", "claude")

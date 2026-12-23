@@ -130,7 +130,7 @@ cat <<EOF
 1. Create a Telegram bot via @BotFather, then put its token in an env file only
    you can read (the daemon and the alert hook both read it). read -s keeps the
    token out of shell history:
-     read -rs t; (umask 077; printf 'TELEGRAM_BRIDGE_BOT_TOKEN=%s\n' "\$t" > $PREFIX/bridge.env)
+     read -rs t; (umask 077; printf 'TELEGRAM_BRIDGE_BOT_TOKEN=%s\n' "\$t" > "$HOME/.telegram-bridge/bridge.env")
    Use a separate bot (and group) per host: one bot has one getUpdates reader.
 
 2. Lock the bridge to your Telegram username:

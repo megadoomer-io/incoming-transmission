@@ -161,7 +161,8 @@ PY
 
 UNIT_NAME="telegram-bridge.service"
 UNIT_SOURCE="$HOME/.telegram-bridge/$UNIT_NAME"
-UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+# Not $XDG_CONFIG_HOME: the user manager doesn't see a shell-exported one.
+UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_DEST="$UNIT_DIR/$UNIT_NAME"
 ENV_FILE="$HOME/.telegram-bridge/bridge.env"
 
@@ -170,9 +171,20 @@ unit_active() {
 }
 
 # Installed by start, whether or not the process is up right now (it may be
-# between Restart= attempts). The analogue of `launchctl list` on macOS.
+# between Restart= attempts, or stopped by hand), so stop still cleans it up.
 unit_loaded() {
     [ -f "$UNIT_DEST" ] || unit_active
+}
+
+# Absolute path to a binary for the unit: the env override, else PATH. Empty if
+# neither, since the runtime rejects a bare name.
+resolve_bin() {
+    local override="$1" name="$2"
+    if [ -n "$override" ]; then
+        echo "$override"
+    else
+        command -v "$name" || true
+    fi
 }
 
 # The env file is the token's source of truth on Linux (the alert hook reads it
@@ -202,7 +214,7 @@ ensure_env_file() {
 }
 
 cmd_start_systemd() {
-    if unit_loaded; then
+    if unit_active; then
         echo "telegram-bridge is already running"
         return 0
     fi
@@ -213,22 +225,34 @@ cmd_start_systemd() {
         return 1
     fi
 
-    ensure_env_file || return 1
-
     seed_state
     mkdir -p "$STATE_DIR"
     require_owner_lock || return 1
 
-    local tmux_bin claude_bin
-    tmux_bin="${TELEGRAM_BRIDGE_TMUX:-$(command -v tmux || echo tmux)}"
-    claude_bin="${TELEGRAM_BRIDGE_CLAUDE:-$(command -v claude || echo claude)}"
+    local tmux_bin claude_bin backend="${TELEGRAM_BRIDGE_SPAWN_BACKEND:-tmux}"
+    claude_bin="$(resolve_bin "${TELEGRAM_BRIDGE_CLAUDE:-}" claude)"
+    if [ -z "$claude_bin" ]; then
+        echo "Error: claude not found on PATH; set TELEGRAM_BRIDGE_CLAUDE to its absolute path." >&2
+        return 1
+    fi
+    tmux_bin="$(resolve_bin "${TELEGRAM_BRIDGE_TMUX:-}" tmux)"
+    if [ -z "$tmux_bin" ]; then
+        if [ "$backend" = "tmux" ]; then
+            echo "Error: tmux not found on PATH; set TELEGRAM_BRIDGE_TMUX, or use TELEGRAM_BRIDGE_SPAWN_BACKEND=rex." >&2
+            return 1
+        fi
+        echo "WARNING: tmux not found on PATH; tmux-bound sessions won't work (spawn backend is $backend)." >&2
+        tmux_bin=tmux
+    fi
+
+    ensure_env_file || return 1
 
     mkdir -p "$UNIT_DIR"
     sed -e "s|__HOME__|$HOME|g" \
         -e "s|__STATE_DIR__|$STATE_DIR|g" \
         -e "s|__TMUX_SOCKET__|${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}|g" \
         -e "s|__TMUX_SESSION__|${TELEGRAM_BRIDGE_TMUX_SESSION:-claude}|g" \
-        -e "s|__SPAWN_BACKEND__|${TELEGRAM_BRIDGE_SPAWN_BACKEND:-tmux}|g" \
+        -e "s|__SPAWN_BACKEND__|$backend|g" \
         -e "s|__REX__|${TELEGRAM_BRIDGE_REX:-}|g" \
         -e "s|__REX_SESSION__|${TELEGRAM_BRIDGE_REX_SESSION:-}|g" \
         -e "s|__REX_WRAPPER__|${TELEGRAM_BRIDGE_REX_WRAPPER-$HOME/bin/with-env-layer}|g" \
@@ -263,7 +287,10 @@ cmd_status_systemd() {
         pid="$(systemctl --user show -p MainPID --value "$UNIT_NAME")"
         echo "Status: running (PID: ${pid:--})"
     else
-        echo "Status: stopped"
+        local active sub
+        active="$(systemctl --user show -p ActiveState --value "$UNIT_NAME" 2>/dev/null || true)"
+        sub="$(systemctl --user show -p SubState --value "$UNIT_NAME" 2>/dev/null || true)"
+        echo "Status: stopped (${active:-unknown}/${sub:-unknown})"
     fi
     print_state
 }
