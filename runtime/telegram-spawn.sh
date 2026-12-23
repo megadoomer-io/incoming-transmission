@@ -303,7 +303,11 @@ case ":$FALLBACK_PATH:" in
 esac
 CAPTURE_SHELL="${SHELL:-}"
 if [ -z "$CAPTURE_SHELL" ]; then CAPTURE_SHELL="$(command -v zsh || echo /bin/sh)"; fi
-USER_PATH="$(PATH="$FALLBACK_PATH" "$CAPTURE_SHELL" -ic 'printf %s "$PATH"' </dev/null 2>/dev/null || true)"
+# Linux distros commonly add ~/.local/bin in ~/.profile, which only a login shell
+# reads; macOS keeps the interactive-only capture it has always used.
+CAPTURE_FLAGS=-ic
+[ "$(uname -s)" = Darwin ] || CAPTURE_FLAGS=-lic
+USER_PATH="$(PATH="$FALLBACK_PATH" "$CAPTURE_SHELL" "$CAPTURE_FLAGS" 'printf %s "$PATH"' </dev/null 2>/dev/null || true)"
 case ":$USER_PATH:" in
     *":$CLAUDE_DIR:"*) ;;
     *) USER_PATH="$FALLBACK_PATH" ;;

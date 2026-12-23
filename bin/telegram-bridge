@@ -78,9 +78,10 @@ cmd_start() {
         return 1
     fi
 
-    seed_state
-    mkdir -p "$STATE_DIR"
+    # Lock check before seeding: a refused start must not leave a state.json with
+    # a null owner that a later start would keep.
     require_owner_lock || return 1
+    seed_state
 
     sed -e "s|__HOME__|$HOME|g" \
         -e "s|__STATE_DIR__|$STATE_DIR|g" \
@@ -176,15 +177,16 @@ unit_loaded() {
     [ -f "$UNIT_DEST" ] || unit_active
 }
 
-# Absolute path to a binary for the unit: the env override, else PATH. Empty if
-# neither, since the runtime rejects a bare name.
+# Absolute path to an executable for the unit: the env override, else PATH.
+# Empty when that isn't an absolute executable path, since the runtime rejects
+# anything else.
 resolve_bin() {
-    local override="$1" name="$2"
-    if [ -n "$override" ]; then
-        echo "$override"
-    else
-        command -v "$name" || true
-    fi
+    local override="$1" name="$2" bin
+    if [ -n "$override" ]; then bin="$override"; else bin="$(command -v "$name" || true)"; fi
+    case "$bin" in
+        /*) [ -x "$bin" ] && echo "$bin" ;;
+    esac
+    return 0
 }
 
 # The env file is the token's source of truth on Linux (the alert hook reads it
@@ -225,24 +227,22 @@ cmd_start_systemd() {
         return 1
     fi
 
-    seed_state
-    mkdir -p "$STATE_DIR"
     require_owner_lock || return 1
+    seed_state
 
     local tmux_bin claude_bin backend="${TELEGRAM_BRIDGE_SPAWN_BACKEND:-tmux}"
     claude_bin="$(resolve_bin "${TELEGRAM_BRIDGE_CLAUDE:-}" claude)"
     if [ -z "$claude_bin" ]; then
-        echo "Error: claude not found on PATH; set TELEGRAM_BRIDGE_CLAUDE to its absolute path." >&2
+        echo "Error: claude not found (on PATH, or TELEGRAM_BRIDGE_CLAUDE isn't an absolute executable path)." >&2
         return 1
     fi
     tmux_bin="$(resolve_bin "${TELEGRAM_BRIDGE_TMUX:-}" tmux)"
     if [ -z "$tmux_bin" ]; then
         if [ "$backend" = "tmux" ]; then
-            echo "Error: tmux not found on PATH; set TELEGRAM_BRIDGE_TMUX, or use TELEGRAM_BRIDGE_SPAWN_BACKEND=rex." >&2
+            echo "Error: tmux not found (on PATH, or TELEGRAM_BRIDGE_TMUX isn't an absolute executable path); set it, or use TELEGRAM_BRIDGE_SPAWN_BACKEND=rex." >&2
             return 1
         fi
-        echo "WARNING: tmux not found on PATH; tmux-bound sessions won't work (spawn backend is $backend)." >&2
-        tmux_bin=tmux
+        echo "WARNING: tmux not found; tmux-bound sessions won't work (spawn backend is $backend)." >&2
     fi
 
     ensure_env_file || return 1
@@ -288,9 +288,16 @@ cmd_status_systemd() {
         echo "Status: running (PID: ${pid:--})"
     else
         local active sub
-        active="$(systemctl --user show -p ActiveState --value "$UNIT_NAME" 2>/dev/null || true)"
-        sub="$(systemctl --user show -p SubState --value "$UNIT_NAME" 2>/dev/null || true)"
-        echo "Status: stopped (${active:-unknown}/${sub:-unknown})"
+        if ! active="$(systemctl --user show -p ActiveState --value "$UNIT_NAME" 2>&1)"; then
+            echo "Status: unknown (systemctl --user failed: $active)"
+            echo "  Over ssh this usually means no user bus; check 'loginctl show-user $USER -p Linger'."
+        else
+            sub="$(systemctl --user show -p SubState --value "$UNIT_NAME" 2>/dev/null || true)"
+            case "$active" in
+                inactive|failed) echo "Status: stopped ($active/${sub:-unknown})" ;;
+                *) echo "Status: $active/${sub:-unknown}" ;;
+            esac
+        fi
     fi
     print_state
 }

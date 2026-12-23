@@ -403,7 +403,10 @@ The same commands drive launchd on macOS and `systemctl --user` on Linux.
   packaged `install.sh` and wiring steps are newly extracted and not yet run from a
   clean clone by a third party. See the status banner up top.
 - **Linux is newer.** The `systemd --user` layer is tested against stubbed
-  `systemctl` only; the first real run is on a Linux host.
+  `systemctl` only; the first real run is on a Linux host. `/new` borrows your
+  PATH from a login, interactive run of `$SHELL`; if that PATH lacks claude's
+  directory the spawn falls back to a fixed PATH without your version-managed
+  tools (node, uv, asdf). Check a spawned session's PATH on first use.
 - **Rex: partial parity.** `/attach` lists only tmux panes, and the window reaper
   is tmux-only. Bind a running Rex session with `/telegram` inside it instead.
 - **Claude Code specific.** Sessions are driven by keystrokes into a Claude Code

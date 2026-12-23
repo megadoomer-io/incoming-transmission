@@ -63,10 +63,26 @@ def _os(env, name):
 
 
 def _bare_path(env):
-    """PATH with the fakes but none of this machine's own tmux/claude."""
+    """PATH with the fakes and the CLI's own tools, but no tmux or claude, even
+    on a host that has them in /usr/bin."""
+    import shutil
     for name in ("tmux", "claude"):
         (env["bin"] / name).unlink()
-    return "{}:/usr/bin:/bin".format(env["bin"])
+    tools = env["tmp"] / "tools"
+    tools.mkdir(exist_ok=True)
+    for name in ("bash", "sh", "sed", "grep", "chmod", "mkdir", "dirname", "rm", "cat", "awk",
+                 "find", "wc", "tr", "id", "seq", "sleep", "env", "touch", "umask"):
+        found = shutil.which(name)
+        if found and not (tools / name).exists():
+            (tools / name).symlink_to(found)
+    return "{}:{}".format(env["bin"], tools)
+
+
+def _exe(env, name):
+    d = env["tmp"] / "opt"
+    d.mkdir(exist_ok=True)
+    _fake(d, name, "exit 0\n")
+    return str(d / name)
 
 
 def _run(env, *args, **extra):
@@ -201,7 +217,7 @@ def test_linux_start_fails_without_claude(env):
 def test_linux_start_fails_without_tmux_on_tmux_backend(env):
     _os(env, "Linux")
     r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, PATH=_bare_path(env),
-             TELEGRAM_BRIDGE_CLAUDE="/opt/claude")
+             TELEGRAM_BRIDGE_CLAUDE=_exe(env, "claude"))
     assert r.returncode != 0
     assert "tmux not found" in r.stderr
     assert not _unit_dest(env).exists()
@@ -209,11 +225,14 @@ def test_linux_start_fails_without_tmux_on_tmux_backend(env):
 
 def test_linux_start_warns_without_tmux_on_rex_backend(env):
     _os(env, "Linux")
+    claude = _exe(env, "claude")
     r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, PATH=_bare_path(env),
-             TELEGRAM_BRIDGE_CLAUDE="/opt/claude", TELEGRAM_BRIDGE_SPAWN_BACKEND="rex")
+             TELEGRAM_BRIDGE_CLAUDE=claude, TELEGRAM_BRIDGE_SPAWN_BACKEND="rex")
     assert r.returncode == 0, r.stderr
     assert "WARNING: tmux not found" in r.stderr
-    assert 'Environment="TELEGRAM_BRIDGE_CLAUDE=/opt/claude"' in _unit_dest(env).read_text()
+    unit = _unit_dest(env).read_text()
+    assert 'Environment="TELEGRAM_BRIDGE_CLAUDE={}"'.format(claude) in unit
+    assert 'Environment="TELEGRAM_BRIDGE_TMUX="' in unit   # empty, never a bare name
 
 
 def test_linux_unit_dir_ignores_xdg_config_home(env):
@@ -228,4 +247,32 @@ def test_linux_status_shows_crash_loop_state(env):
     _os(env, "Linux")
     r = _run(env, "status")
     assert r.returncode == 0, r.stderr
-    assert "Status: stopped (activating/auto-restart)" in r.stdout
+    assert "Status: activating/auto-restart" in r.stdout
+
+
+def test_linux_start_rejects_bad_override(env):
+    _os(env, "Linux")
+    for bad in ("claude", str(env["tmp"] / "missing" / "claude")):
+        r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_CLAUDE=bad)
+        assert r.returncode != 0 and "claude not found" in r.stderr
+    assert not _unit_dest(env).exists()
+
+
+def test_refused_start_seeds_no_state(env):
+    # A later start with the username must not inherit a null owner.
+    _os(env, "Linux")
+    e = dict(env["env"])
+    del e["TELEGRAM_BRIDGE_ALLOWED_USERNAME"]
+    subprocess.run([str(CLI), "start"], env=dict(e, TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN),
+                   text=True, capture_output=True, timeout=30)
+    state = env["home"] / ".local" / "state" / "telegram-bridge" / "state.json"
+    assert not state.exists()
+    assert _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN).returncode == 0
+    assert '"allowed_username": "owner"' in state.read_text()
+
+
+def test_linux_status_reports_systemctl_failure(env):
+    _os(env, "Linux")
+    _fake(env["bin"], "systemctl", 'echo "Failed to connect to bus" >&2\nexit 1\n')
+    r = _run(env, "status")
+    assert "Status: unknown (systemctl --user failed: Failed to connect to bus)" in r.stdout
