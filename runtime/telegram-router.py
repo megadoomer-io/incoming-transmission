@@ -847,7 +847,11 @@ TMUX = bridge_backend.TmuxBackend(run=lambda *a, **k: _tmux(*a),
                                   pane_for_pid=lambda pid: _pane_for_claude_pid(pid),
                                   session=TMUX_SESSION, tmux_bin=TMUX_BIN,
                                   socket=bridge_backend.TMUX_SOCKET)
-BACKENDS = {TMUX.name: TMUX}
+REX = bridge_backend.RexBackend()
+BACKENDS = {TMUX.name: TMUX, REX.name: REX}
+# Where /new opens a session: "tmux" or "rex". A session's own compaction rollover
+# stays in the terminal it runs in (telegram-spawn.sh decides that from its env).
+SPAWN_BACKEND = os.environ.get("TELEGRAM_BRIDGE_SPAWN_BACKEND", "tmux").strip() or "tmux"
 
 
 def backend_for(reg):
@@ -2123,8 +2127,14 @@ def handle_message(msg, state):
             send_message(chat_id, "spawn script missing: {}".format(SPAWN_SCRIPT),
                          thread_id=thread_id, reply_to=message_id)
             return
+        spawner = BACKENDS.get(SPAWN_BACKEND)
+        if spawner is None:
+            send_message(chat_id, "spawn failed: unknown TELEGRAM_BRIDGE_SPAWN_BACKEND "
+                         "{!r}".format(SPAWN_BACKEND), thread_id=thread_id,
+                         reply_to=message_id)
+            return
         try:
-            proc = TMUX.spawn(SPAWN_SCRIPT, target, intent)
+            proc = spawner.spawn(SPAWN_SCRIPT, target, intent)
         except Exception as e:
             send_message(chat_id, "spawn failed: {}".format(e),
                          thread_id=thread_id, reply_to=message_id)

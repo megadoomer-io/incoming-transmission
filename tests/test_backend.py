@@ -136,3 +136,142 @@ def test_unrunnable_tmux_reports_false(monkeypatch):
     assert b.run("list-panes") is None
     assert b.set_binding("%1", 1) is False
     assert b.capture("%1") == ""
+
+
+# --- RexBackend -------------------------------------------------------------
+
+import json as _json
+
+BLOCK = "block:01a29add-266e-7806-9910-1b3dd90b6f44"
+
+
+class _P:
+    def __init__(self, rc=0, out=""):
+        self.returncode, self.stdout = rc, out
+
+
+def _rex(replies=None, ppid=None):
+    calls = []
+
+    def exec_(*args):
+        calls.append(args)
+        for key, reply in (replies or {}).items():
+            if args[:len(key)] == key:
+                return reply
+        return _P()
+
+    b = bridge_backend.RexBackend(exec_=exec_, ppid_of=lambda: ppid or {})
+    return b, calls
+
+
+def _process(child=500, last_exit=None):
+    return _P(0, _json.dumps({"last_exit": last_exit, "child": {"pid": child},
+                              "foreground": {"pid": 700, "name": "claude", "cwd": "/src/p"}}))
+
+
+def test_rex_never_targets_an_empty_or_foreign_block():
+    # rex falls back to the focused block when -b is empty; the backend must not
+    # call rex at all then.
+    b, calls = _rex()
+    b.send_text("", "TELEGRAM WAKE")
+    b.send_key(None, bridge_backend.KEY_ESCAPE)
+    assert b.capture("") == ""
+    assert b.find_session({"rex_block": "", "claude_pid": 1}) is None
+    b.send_text("%3", "x")                       # a tmux handle is not a block
+    b.kill("")
+    assert calls == []
+
+
+def test_rex_send_text_and_keys():
+    b, calls = _rex()
+    b.send_text(BLOCK, "-starts with a dash")
+    b.send_key(BLOCK, bridge_backend.KEY_ESCAPE)
+    assert calls == [("send", "-b", BLOCK, "--", "-starts with a dash"),
+                     ("send-key", "-b", BLOCK, "enter"),
+                     ("send-key", "-b", BLOCK, "esc")]
+
+
+def test_rex_capture_reads_only_the_visible_tail():
+    screen = "".join("line %d\n" % i for i in range(200))
+    total = len(screen.encode())
+    replies = {
+        ("block", "call", "-b", BLOCK, "size"): _P(0, _json.dumps({"rows": 10, "columns": 20})),
+        ("block", "call", "-b", BLOCK, "format"): _P(0, _json.dumps(
+            {"content": "l", "id": 7, "total": total})),
+    }
+    b, calls = _rex(replies)
+
+    def exec_(*args):
+        calls.append(args)
+        if args[:5] == ("block", "call", "-b", BLOCK, "blob_read"):
+            req = _json.loads(args[5])
+            return _P(0, _json.dumps({"id": 7, "data": screen.encode()[req["offset"]:].decode(),
+                                      "total": total, "eof": True}))
+        for key, reply in replies.items():
+            if args[:len(key)] == key:
+                return reply
+        return _P(1, "")
+
+    b._exec_override = exec_
+    out = b.capture(BLOCK)
+    assert out.splitlines() == ["line %d" % i for i in range(190, 200)]
+    fmt = [c for c in calls if c[4] == "format"][0]
+    assert _json.loads(fmt[5]) == {"format": "text", "trim": True, "max_bytes": 1}
+    assert not [c for c in calls if c[0] == "capture"]      # never the full scrollback
+
+
+def test_rex_capture_small_output_and_failures():
+    small = {("block", "call", "-b", BLOCK, "size"): _P(0, _json.dumps({"rows": 3})),
+             ("block", "call", "-b", BLOCK, "format"): _P(0, _json.dumps(
+                 {"content": "a\nb\nc\nd\n", "total": 8}))}
+    b, _ = _rex(small)
+    assert b.capture(BLOCK) == "b\nc\nd\n"
+    b, _ = _rex({("block", "call"): _P(1, "")})
+    assert b.capture(BLOCK) == ""
+
+
+def test_rex_send_text_skips_enter_when_send_fails():
+    b, calls = _rex({("send",): _P(1, "")})
+    b.send_text(BLOCK, "TELEGRAM WAKE")
+    assert calls == [("send", "-b", BLOCK, "--", "TELEGRAM WAKE")]
+
+
+def test_rex_find_session_requires_claude_inside_live_block():
+    # claude 700 -> zsh 600 -> block child 500
+    ppid = {700: 600, 600: 500, 500: 1}
+    b, calls = _rex({("block", "call"): _process(child=500)}, ppid=ppid)
+    reg = {"rex_block": BLOCK, "claude_pid": 700}
+    assert b.find_session(reg) == BLOCK
+    assert calls[0] == ("block", "call", "-b", BLOCK, "process")
+    # claude exited, a shell remains: its pid no longer descends from the block
+    assert b.find_session({"rex_block": BLOCK, "claude_pid": 999}) is None
+
+
+def test_rex_find_session_dead_block_or_exited_command():
+    b, _ = _rex({("block", "call"): _P(3, "")})          # block not found
+    assert b.find_session({"rex_block": BLOCK, "claude_pid": 500}) is None
+    b, _ = _rex({("block", "call"): _process(last_exit=0)}, ppid={})
+    assert b.find_session({"rex_block": BLOCK, "claude_pid": 500}) is None
+    b, _ = _rex({("block", "call"): _P(0, "not json")})
+    assert b.find_session({"rex_block": BLOCK, "claude_pid": 500}) is None
+
+
+def test_rex_describe_and_binding():
+    b, _ = _rex({("block", "call"): _process(child=500)})
+    assert b.describe(BLOCK) == ("/src/p", "500")
+    assert b.set_binding(BLOCK, 1) is True and b.set_binding("", 1) is False
+    assert b.list_bindings() == {} and b.list_candidates() == []
+
+
+def test_rex_kill_closes_block():
+    b, calls = _rex()
+    b.kill(BLOCK)
+    assert calls == [("block", "close", BLOCK)]
+
+
+def test_rex_exec_disables_autostart(monkeypatch):
+    seen = []
+    monkeypatch.setattr(bridge_backend.subprocess, "run",
+                        lambda argv, **kw: seen.append(argv) or _P())
+    bridge_backend.RexBackend(rex_bin="rex").send_key(BLOCK, bridge_backend.KEY_ENTER)
+    assert seen == [["rex", "--autostart=false", "send-key", "-b", BLOCK, "enter"]]
