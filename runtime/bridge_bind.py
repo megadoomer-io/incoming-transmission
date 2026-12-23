@@ -169,7 +169,9 @@ def find_claude_ancestor(start_pid, table=None):
     """The nearest ancestor of start_pid (inclusive) whose command is `claude`, or
     None. Outside tmux there is no pane pid to record, so a Rex bind stores the
     claude process itself as claude_pid: the router's liveness checks then track
-    the session, and a dead session's topic gets reaped like a tmux one."""
+    the session, and a dead session's topic gets reaped like a tmux one. Matches by
+    name, so the nearest `claude` wins: run from a nested `claude -p`, it finds the
+    nested one."""
     if table is None:
         table = _process_table()
     pid = start_pid
@@ -227,6 +229,12 @@ def _self_bind_main():
             pane_pid = ""
     else:
         pane_pid = str(find_claude_ancestor(os.getppid()) or "")
+        if not pane_pid:
+            # Without a pid, nothing can tell when this session ends: the resolver
+            # would keep matching the block and the router would never reap it.
+            sys.stderr.write("bind-self: no `claude` process above this one; "
+                             "can't bind a Rex block without it\n")
+            return 1
     try:
         branch = subprocess.run(
             ["git", "-C", cwd, "branch", "--show-current"],

@@ -152,7 +152,9 @@ def test_rex_block_disagrees_with_env_registry_wins_and_logs():
 
 def _write_entry(reg, tid, **fields):
     import json
-    entry = {"thread_id": tid, "registered_at": "2026-12-22T00:00:00Z"}
+    import os
+    entry = {"thread_id": tid, "registered_at": "2026-12-22T00:00:00Z",
+             "claude_pid": os.getpid()}
     entry.update(fields)
     (reg / "{}.json".format(tid)).write_text(json.dumps(entry))
 
@@ -198,3 +200,18 @@ def test_cli_thread_id_prints_bare_id(tmp_path):
     out = subprocess.run([sys.executable, str(script), "--thread-id"], env=env,
                          capture_output=True, text=True, timeout=10)
     assert out.returncode == 0 and out.stdout == ""
+
+
+def test_read_rex_block_binding_skips_dead_or_missing_pid(tmp_path):
+    # An exited session's entry must not capture the next claude in the block.
+    import subprocess
+    import sys
+    dead = subprocess.run([sys.executable, "-c", "import os;print(os.getpid())"],
+                          capture_output=True, text=True).stdout.strip()
+    _write_entry(tmp_path, 2200, rex_block=BLOCK, claude_pid=int(dead),
+                 registered_at="2026-12-22T09:00:00Z")
+    _write_entry(tmp_path, 2201, rex_block=BLOCK, claude_pid=None,
+                 registered_at="2026-12-22T10:00:00Z")
+    assert bridge_resolve.read_rex_block_binding(BLOCK, registry_dir=str(tmp_path)) == ""
+    _write_entry(tmp_path, 2202, rex_block=BLOCK, registered_at="2026-12-21T00:00:00Z")
+    assert bridge_resolve.read_rex_block_binding(BLOCK, registry_dir=str(tmp_path)) == "2202"

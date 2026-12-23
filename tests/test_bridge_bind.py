@@ -223,3 +223,14 @@ def test_self_bind_outside_tmux_and_rex_refuses(monkeypatch, tmp_path, capsys):
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("bound")))
     assert bridge_bind._self_bind_main() == 1
     assert "Rex block" in capsys.readouterr().err
+
+
+def test_self_bind_in_rex_block_without_claude_pid_refuses(monkeypatch, tmp_path, capsys):
+    _self_bind_env(monkeypatch, tmp_path, REX_BLOCK=BLOCK)
+    monkeypatch.setattr(bridge_bind, "find_claude_ancestor", lambda pid: None)
+    monkeypatch.setattr(bridge_bind, "bind_pane",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("bound")))
+    monkeypatch.setattr(bridge_bind.subprocess, "run",
+                        lambda argv, **kw: type("R", (), {"stdout": "main\n"})())
+    assert bridge_bind._self_bind_main() == 1
+    assert "claude" in capsys.readouterr().err

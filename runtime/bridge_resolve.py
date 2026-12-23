@@ -82,10 +82,30 @@ def read_pane_option(pane, tmux_bin=TMUX_BIN):
     return out.stdout.strip()
 
 
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def read_rex_block_binding(block, registry_dir=None):
     """Return the thread id (str) of the registry entry bound to Rex block `block`,
     or "" when none matches or on any failure. A few small JSON reads; no subprocess.
-    Ties (a stale entry left by a crash) go to the newest registered_at."""
+
+    Only entries whose claude_pid is alive count. A block outlives the sessions in
+    it, so an entry left by an exited session would otherwise bind the next claude
+    started in that block to a dead topic until the router reaps it. Ties go to the
+    newest registered_at."""
     if not block:
         return ""
     registry_dir = REGISTRY_DIR if registry_dir is None else registry_dir
@@ -105,7 +125,7 @@ def read_rex_block_binding(block, registry_dir=None):
         if not isinstance(entry, dict) or entry.get("rex_block") != block:
             continue
         tid = entry.get("thread_id")
-        if tid is None:
+        if tid is None or not _pid_alive(entry.get("claude_pid")):
             continue
         at = str(entry.get("registered_at") or "")
         if not best or at > best_at:
