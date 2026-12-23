@@ -32,9 +32,10 @@ RUNTIME = Path(__file__).resolve().parent.parent / "runtime"
 
 
 def _install_fake_mcp():
-    """telegram-auq-mcp.py does `from mcp.server.fastmcp import FastMCP` -- a
-    runtime-only dep absent from the dev group. Stub just the surface it touches
-    (FastMCP with a no-op tool() decorator and run()) so the module imports."""
+    """telegram-auq-mcp.py does `from mcp.server.fastmcp import Context, FastMCP`
+    -- a runtime-only dep absent from the dev group. Stub just the surface it
+    touches (FastMCP with a no-op tool() decorator and run(), and Context) so the
+    module imports."""
     if "mcp.server.fastmcp" in sys.modules:
         return
 
@@ -52,6 +53,7 @@ def _install_fake_mcp():
     server_mod = types.ModuleType("mcp.server")
     fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
     fastmcp_mod.FastMCP = FastMCP
+    fastmcp_mod.Context = type("Context", (), {})
     mcp_mod.server = server_mod
     server_mod.fastmcp = fastmcp_mod
     sys.modules["mcp"] = mcp_mod
