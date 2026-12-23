@@ -173,7 +173,7 @@ IDLE = {"hook_event_name": "Notification", "notification_type": "idle_prompt",
 
 def test_main_sends_with_host_token(alert, monkeypatch):
     calls = _run_main(alert, monkeypatch, IDLE)
-    assert calls == [("tok", -100, "2200", "⏳ Waiting on you: waiting")]
+    assert calls == [("tok", -100, 2200, "⏳ Waiting on you: waiting")]
     assert not os.path.exists(alert.SPOOL)
 
 
@@ -244,8 +244,8 @@ def test_plan_replays_fresh_and_collapses_stale(router):
 def test_drain_sends_and_clears(router, monkeypatch, tmp_path):
     _spool(router.ALERT_SPOOL, {"ts": 1000, "thread_id": 7, "text": "hi"})
     sent = []
-    monkeypatch.setattr(router, "send_message",
-                        lambda chat, text, thread_id=None: sent.append((thread_id, text)) or {"ok": True})
+    monkeypatch.setattr(router, "_send_alert",
+                        lambda chat, text, tid: sent.append((tid, text)) or "ok")
     router.drain_alert_spool(-100, now=1010)
     assert sent == [(7, "hi")]
     assert not router.ALERT_SPOOL.exists()
@@ -255,8 +255,8 @@ def test_drain_sends_and_clears(router, monkeypatch, tmp_path):
 def test_drain_requeues_failed_sends(router, monkeypatch, tmp_path):
     _spool(router.ALERT_SPOOL, {"ts": 1000, "thread_id": 7, "text": "a"},
            {"ts": 1001, "thread_id": 8, "text": "b"})
-    monkeypatch.setattr(router, "send_message",
-                        lambda chat, text, thread_id=None: None if thread_id == 8 else {"ok": True})
+    monkeypatch.setattr(router, "_send_alert",
+                        lambda chat, text, tid: "retry" if tid == 8 else "ok")
     router.drain_alert_spool(-100, now=1010)
     left = [json.loads(l) for l in router.ALERT_SPOOL.read_text().splitlines()]
     assert left == [{"ts": 1001, "thread_id": 8, "text": "b"}]   # original ts kept
@@ -267,11 +267,11 @@ def test_append_during_drain_survives(router, monkeypatch, tmp_path):
     # A hook appending while the drain sends lands in a NEW spool, not the claim.
     _spool(router.ALERT_SPOOL, {"ts": 1000, "thread_id": 7, "text": "first"})
 
-    def send(chat, text, thread_id=None):
+    def send(chat, text, tid):
         _spool(router.ALERT_SPOOL, {"ts": 1005, "thread_id": 9, "text": "late"})
-        return {"ok": True}
+        return "ok"
 
-    monkeypatch.setattr(router, "send_message", send)
+    monkeypatch.setattr(router, "_send_alert", send)
     router.drain_alert_spool(-100, now=1010)
     left = [json.loads(l) for l in router.ALERT_SPOOL.read_text().splitlines()]
     assert left == [{"ts": 1005, "thread_id": 9, "text": "late"}]
@@ -280,8 +280,8 @@ def test_append_during_drain_survives(router, monkeypatch, tmp_path):
 def test_drain_picks_up_leftover_claims(router, monkeypatch, tmp_path):
     _spool(tmp_path / "alert-spool.claim.1.2", {"ts": 1000, "thread_id": 7, "text": "crashed"})
     sent = []
-    monkeypatch.setattr(router, "send_message",
-                        lambda chat, text, thread_id=None: sent.append(text) or {"ok": True})
+    monkeypatch.setattr(router, "_send_alert",
+                        lambda chat, text, tid: sent.append(text) or "ok")
     router.drain_alert_spool(-100, now=1010)
     assert sent == ["crashed"] and not list(tmp_path.glob("alert-spool.claim.*"))
 
@@ -290,3 +290,91 @@ def test_drain_without_chat_id_leaves_spool(router, tmp_path):
     _spool(router.ALERT_SPOOL, {"ts": 1000, "thread_id": 7, "text": "x"})
     router.drain_alert_spool(None, now=1010)
     assert router.ALERT_SPOOL.exists()
+
+
+# --- review follow-ups ----------------------------------------------------------
+
+def test_notification_without_type_does_not_alert(alert):
+    assert alert.build_alert({"hook_event_name": "Notification",
+                              "message": "Claude needs your permission to use Bash"}) is None
+
+
+def test_idle_after_topic_reply_does_not_alert(alert, tmp_path):
+    tp = _transcript(tmp_path, [_user("TELEGRAM WAKE 2200"),
+                                _assistant(_bash("~/.telegram-bridge/telegram-send.sh -100 2200 'ok'"))])
+    assert alert.build_alert({"hook_event_name": "Notification", "session_id": "s",
+                              "notification_type": "idle_prompt",
+                              "transcript_path": tp}) is None
+
+
+def test_idle_alert_debounced(alert, tmp_path):
+    p = dict(IDLE, session_id="s9", transcript_path=_transcript(tmp_path, []))
+    assert alert.build_alert(p, now=50_000) is not None
+    assert alert.build_alert(p, now=50_030) is None
+    # A different kind keeps its own window.
+    assert alert.build_alert(dict(p, notification_type="elicitation_dialog"),
+                             now=50_030) is not None
+
+
+def test_reading_the_send_script_is_not_a_reply(alert, tmp_path):
+    tp = _transcript(tmp_path, [_user("look"), _assistant(
+        _bash("grep -n foo ~/.telegram-bridge/telegram-send.sh"), _text("found it"))])
+    assert alert.build_alert({"hook_event_name": "Stop", "session_id": "g",
+                              "transcript_path": tp}, now=1).startswith("✅")
+
+
+def test_non_numeric_thread_abstains(alert, monkeypatch):
+    calls = _run_main(alert, monkeypatch, IDLE, thread="general")
+    assert calls == [] and not os.path.exists(alert.SPOOL)
+
+
+def test_append_after_rename_goes_to_new_spool(alert, tmp_path, monkeypatch):
+    # The router renamed the spool between our open() and write(): the inode check
+    # sends the line to a fresh spool, never into the claim.
+    spool = Path(alert.SPOOL)
+    spool.write_text("")
+    claim = tmp_path / "alert-spool.claim.1.1"
+    real_flock = alert.fcntl.flock
+    renamed = []
+
+    def flock(fd, op):
+        if not renamed:
+            os.rename(str(spool), str(claim))
+            renamed.append(1)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(alert.fcntl, "flock", flock)
+    alert.append_spool('{"ts": 1, "thread_id": 7, "text": "x"}\n')
+    assert claim.read_text() == ""
+    assert json.loads(spool.read_text())["thread_id"] == 7
+
+
+def test_drain_drops_rejected_and_ancient_alerts(router, monkeypatch, tmp_path):
+    now = 200_000
+    _spool(router.ALERT_SPOOL,
+           {"ts": now - 10, "thread_id": 7, "text": "deleted topic"},
+           {"ts": now - 2 * 86400, "thread_id": 8, "text": "ancient"})
+    sent = []
+    monkeypatch.setattr(router, "_send_alert",
+                        lambda chat, text, tid: sent.append(tid) or "drop")
+    router.drain_alert_spool(-100, now=now)
+    assert sent == [7]                       # ancient one never sent
+    assert not router.ALERT_SPOOL.exists()   # dropped, not requeued
+
+
+def test_send_alert_classifies_errors(router, monkeypatch):
+    import urllib.error
+
+    def raise_(code):
+        def f(method, params):
+            raise urllib.error.HTTPError("u", code, "x", {}, None)
+        return f
+
+    monkeypatch.setattr(router, "api_call", raise_(400))
+    assert router._send_alert(-100, "t", 7) == "drop"
+    monkeypatch.setattr(router, "api_call", raise_(429))
+    assert router._send_alert(-100, "t", 7) == "retry"
+    monkeypatch.setattr(router, "api_call", raise_(502))
+    assert router._send_alert(-100, "t", 7) == "retry"
+    monkeypatch.setattr(router, "api_call", lambda m, p: {"ok": True})
+    assert router._send_alert(-100, "t", 7) == "ok"

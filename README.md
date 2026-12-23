@@ -197,7 +197,7 @@ the skill):
    variable expansion would dodge the allowlist and prompt you on every housekeeping
    step (especially once the session is gated).
 
-5. **Alert hooks** (phone alerts for "blocked on you" and "done") — register
+5. **Alert hooks** (phone alerts for "blocked on you" and "done"): register
    `telegram-alert.py` for Notification and Stop in `~/.claude/settings.json`:
    ```json
    { "hooks": {
@@ -207,15 +207,19 @@ the skill):
        "Stop": [ { "hooks": [ { "type": "command", "timeout": 10,
            "command": "~/.telegram-bridge/telegram-alert.py" } ] } ] } }
    ```
-   It alerts only in bridged sessions. "Blocked" fires for an idle prompt or an
-   elicitation dialog (permission prompts and AskUserQuestion are already forwarded).
-   "Done" fires when a turn ends without replying in its topic, at most once per 10
-   minutes per session. The bot token comes from this host's router config (the
-   rendered launchd plist, or `~/.telegram-bridge/bridge.env`), not the session env,
-   so keyboard-started sessions alert too. The send has a 3s timeout; on failure the
-   alert is spooled to `~/.local/state/telegram-bridge/alert-spool.jsonl`, and the
-   router sends it on its next sweep. Alerts older than 15 minutes are folded into
-   one "N alerts missed" note per topic.
+   It alerts only in bridged sessions. "Blocked" fires for an elicitation dialog, or
+   for an idle prompt after a turn that didn't reply in the topic (permission
+   prompts and AskUserQuestion are already forwarded). "Done" fires when a turn ends
+   without replying in its topic. Each kind goes out at most once per 10 minutes per
+   session. The bot token comes from this host's router config, not the session env,
+   so keyboard-started sessions alert too: the rendered launchd plist while the
+   router is installed, else a `~/.telegram-bridge/bridge.env` file (mode 600) with a
+   `TELEGRAM_BRIDGE_BOT_TOKEN=...` line, which you create. The send has a 3s
+   timeout. On failure the alert is spooled to
+   `~/.local/state/telegram-bridge/alert-spool.jsonl`, and the router sends it on its
+   next sweep: alerts under 15 minutes old as written, older ones folded into one
+   "N alerts missed" note per topic, and ones over a day old or rejected by Telegram
+   (for example a deleted topic) dropped.
 
 ## Commands
 

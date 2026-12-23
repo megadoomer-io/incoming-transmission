@@ -13,11 +13,14 @@
 # and Stop; see README "Claude Code wiring".
 #
 # Which moments alert:
-#   - Notification idle_prompt / elicitation_dialog: "blocked on you". Permission
-#     prompts and AskUserQuestion are already forwarded by the PreToolUse hooks.
+#   - Notification elicitation_dialog, and idle_prompt when the turn didn't reply
+#     in the topic: "blocked on you". Permission prompts and AskUserQuestion are
+#     already forwarded by the PreToolUse hooks.
 #   - Stop: "done", only when the turn sent nothing to the topic (a Telegram-driven
-#     turn already replied there), at most once per DONE_DEBOUNCE_SECONDS per
-#     session.
+#     turn already replied there).
+# Each kind goes out at most once per DEBOUNCE_SECONDS per session. Reading the
+# turn from the transcript is best effort: Stop can fire before the final
+# assistant message is flushed, so the excerpt may be the one before it.
 #
 # Delivery: the bot token comes from this host's bridge config (the router's
 # launchd plist, or an env file), never the session env, so every session on the
@@ -27,9 +30,11 @@
 #
 # Stdlib only; never fails the hook (always exits 0).
 
+import fcntl
 import json
 import os
 import plistlib
+import re
 import sys
 import time
 import urllib.error
@@ -49,7 +54,7 @@ ENV_FILE = os.path.join(os.path.expanduser("~"), ".telegram-bridge", "bridge.env
 TOKEN_KEY = "TELEGRAM_BRIDGE_BOT_TOKEN"
 
 SEND_TIMEOUT_SECONDS = 3
-DONE_DEBOUNCE_SECONDS = 600
+DEBOUNCE_SECONDS = 600
 BLOCKED_TYPES = ("idle_prompt", "elicitation_dialog")
 # One O_APPEND write of at most PIPE_BUF bytes lands whole, even with concurrent
 # writers; keep each spool line under it.
@@ -127,6 +132,11 @@ def _is_prompt(entry):
     return False
 
 
+# telegram-send.sh run as a command with its chat and thread arguments, not just
+# named (a grep or cat of the script doesn't count).
+_SEND_CALL = re.compile(r"(?:^|[\s;&|(])(?:\S*/)?telegram-send\.sh\s+\S+\s+\S+")
+
+
 def _sends_to_topic(block):
     if not isinstance(block, dict) or block.get("type") != "tool_use":
         return False
@@ -134,7 +144,7 @@ def _sends_to_topic(block):
     if name.startswith("mcp__") and "telegram" in name.lower():
         return True
     if name == "Bash":
-        return "telegram-send" in str((block.get("input") or {}).get("command", ""))
+        return bool(_SEND_CALL.search(str((block.get("input") or {}).get("command", ""))))
     return False
 
 
@@ -157,14 +167,14 @@ def last_turn(entries):
     return sent, text
 
 
-def _debounced(session_id, now, debounce_dir=None):
-    """True if a done alert went out for this session within the debounce window;
-    otherwise record `now` and return False."""
+def _debounced(session_id, kind, now, debounce_dir=None):
+    """True if a `kind` alert went out for this session within the debounce
+    window; otherwise record `now` and return False."""
     debounce_dir = DEBOUNCE_DIR if debounce_dir is None else debounce_dir
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in session_id)[:128]
-    path = os.path.join(debounce_dir, (safe or "session") + ".done")
+    path = os.path.join(debounce_dir, "%s.%s" % (safe or "session", kind))
     try:
-        if now - os.path.getmtime(path) < DONE_DEBOUNCE_SECONDS:
+        if now - os.path.getmtime(path) < DEBOUNCE_SECONDS:
             return True
     except OSError:
         pass
@@ -188,9 +198,18 @@ def build_alert(payload, now=None):
     alert. Stop handling reads the transcript and the debounce state."""
     now = time.time() if now is None else now
     event = payload.get("hook_event_name") or ""
+    session = str(payload.get("session_id") or "")
     if event == "Notification":
         kind = payload.get("notification_type") or ""
-        if kind and kind not in BLOCKED_TYPES:
+        if kind not in BLOCKED_TYPES:
+            return None
+        if kind == "idle_prompt":
+            # Idle after a turn that answered in the topic: the owner already has
+            # the reply, so this is their move, not a block.
+            sent, _ = last_turn(_transcript_tail(payload.get("transcript_path") or ""))
+            if sent:
+                return None
+        if _debounced(session, kind, now):
             return None
         msg = _excerpt(payload.get("message") or "", 200)
         if kind == "elicitation_dialog":
@@ -202,7 +221,7 @@ def build_alert(payload, now=None):
         sent, text = last_turn(_transcript_tail(payload.get("transcript_path") or ""))
         if sent:
             return None
-        if _debounced(str(payload.get("session_id") or ""), now):
+        if _debounced(session, "done", now):
             return None
         return "✅ Done" + (": " + _excerpt(text, 200) if text else "")
     return None
@@ -233,16 +252,32 @@ def spool_line(thread_id, text, now):
 
 
 def append_spool(line, spool=None):
+    """Append under an exclusive flock, and only once the open file is still the
+    spool: the router renames the spool to a claim and holds that claim's lock
+    until it's sent and unlinked, so a line never lands in a claim already read."""
     spool = SPOOL if spool is None else spool
     try:
         os.makedirs(os.path.dirname(spool), exist_ok=True)
-        fd = os.open(spool, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    except OSError:
+        return
+    for _ in range(5):
         try:
-            os.write(fd, line.encode())
+            fd = os.open(spool, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        except OSError:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                current = os.stat(spool).st_ino
+            except OSError:
+                current = None
+            if current == os.fstat(fd).st_ino:
+                os.write(fd, line.encode())
+                return
+        except OSError:
+            return
         finally:
             os.close(fd)
-    except OSError:
-        pass
 
 
 def main(stdin=sys.stdin, env=None, now=None):
@@ -253,9 +288,10 @@ def main(stdin=sys.stdin, env=None, now=None):
         return
     if not isinstance(payload, dict):
         return
-    thread_id = bridge_resolve.resolve(env=env)
-    if not thread_id:
-        return
+    try:
+        thread_id = int(bridge_resolve.resolve(env=env) or "")
+    except ValueError:
+        return                                 # unbound, or not a forum topic id
     text = build_alert(payload, now)
     if not text:
         return

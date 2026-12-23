@@ -64,9 +64,11 @@ TOPICS_LEDGER = STATE_DIR / "topics.json"
 MSG_INDEX = STATE_DIR / "msg-index.jsonl"
 MSG_INDEX_MAX_LINES = 5000
 # Alerts the telegram-alert hook couldn't send (Telegram down, no token on the
-# host). Drained here on start and every context sweep.
+# host). The context loop drains it on every sweep, the first one at startup.
 ALERT_SPOOL = STATE_DIR / "alert-spool.jsonl"
 ALERT_FRESH_SECONDS = 15 * 60
+# Spooled alerts older than this are dropped unsent.
+ALERT_MAX_AGE_SECONDS = 24 * 3600
 INBOX_ROOT = Path("/tmp/claude-telegram/sessions")
 BRIDGE_DIR = Path.home() / ".telegram-bridge"
 SPAWN_SCRIPT = BRIDGE_DIR / "telegram-spawn.sh"
@@ -504,11 +506,31 @@ def _plan_spool_replay(entries, now, fresh_seconds=ALERT_FRESH_SECONDS):
     return plan + fresh
 
 
+def _send_alert(chat_id, text, thread_id):
+    """Send one spooled alert: "ok", "retry" (network, 429, 5xx) or "drop" (any
+    other 4xx, such as a deleted topic, which no retry will fix)."""
+    params = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": "true",
+              "message_thread_id": thread_id}
+    try:
+        api_call("sendMessage", params)
+        return "ok"
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code < 500 and e.code != 429:
+            log("alert spool: dropping alert for topic {} (HTTP {})".format(thread_id, e.code))
+            return "drop"
+        return "retry"
+    except (urllib.error.URLError, OSError, ValueError):
+        return "retry"
+
+
 def drain_alert_spool(chat_id, now=None):
     """Send whatever telegram-alert spooled. The spool is renamed to a claim file
-    before reading, so a hook appending meanwhile writes a fresh spool and nothing
-    is lost; claim files left by a crash are picked up on the next drain. Alerts
-    that still fail to send go back on the spool."""
+    and each claim is read under an exclusive flock held until it's unlinked. The
+    hook writes under the same lock and only after checking that its file is still
+    the spool, so a line is either in a claim we read or in the new spool. Claims
+    left by a crash are picked up on the next drain. Alerts that fail with a
+    retryable error go back on the spool."""
+    import fcntl
     if chat_id is None:
         return
     now = time.time() if now is None else now
@@ -517,41 +539,52 @@ def drain_alert_spool(chat_id, now=None):
         os.rename(str(ALERT_SPOOL), str(claim))
     except OSError:
         pass                                   # no spool right now
-    claims = sorted(STATE_DIR.glob("alert-spool.claim.*"))
-    if not claims:
-        return
-    entries = []
-    for c in claims:
-        try:
-            for line in c.read_text().splitlines():
+    held, entries = [], []
+    try:
+        for c in sorted(STATE_DIR.glob("alert-spool.claim.*")):
+            try:
+                fh = open(str(c), "r+")
+            except OSError:
+                continue
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            held.append((c, fh))
+            for line in fh.read().splitlines():
                 try:
                     entries.append(json.loads(line))
                 except ValueError:
                     continue
-        except OSError:
-            continue
-    requeue = []
-    for tid, text, sources in _plan_spool_replay(entries, now):
-        if send_message(chat_id, text, thread_id=tid) is None:
-            requeue.extend(sources)
-    if requeue:
-        try:
-            fd = os.open(str(ALERT_SPOOL), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        if not held:
+            return
+        live = [e for e in entries
+                if isinstance(e, dict) and now - int(e.get("ts", 0) or 0) <= ALERT_MAX_AGE_SECONDS]
+        requeue, sent = [], 0
+        for tid, text, sources in _plan_spool_replay(live, now):
+            result = _send_alert(chat_id, text, tid)
+            if result == "retry":
+                requeue.extend(sources)
+            elif result == "ok":
+                sent += len(sources)
+        if requeue:
             try:
-                for e in requeue:
-                    os.write(fd, (json.dumps(e, ensure_ascii=False) + "\n").encode())
-            finally:
-                os.close(fd)
-        except OSError as e:
-            log("ERROR requeue alert spool: {}".format(e))
-            return                             # keep the claims for the next drain
-    for c in claims:
-        try:
-            c.unlink()
-        except OSError:
-            pass
-    log("alert spool: sent {}, requeued {}".format(
-        len(entries) - len(requeue), len(requeue)))
+                fd = os.open(str(ALERT_SPOOL), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    for e in requeue:
+                        os.write(fd, (json.dumps(e, ensure_ascii=False) + "\n").encode())
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                log("ERROR requeue alert spool: {}".format(e))
+                return                         # keep the claims for the next drain
+        for c, _ in held:
+            try:
+                c.unlink()
+            except OSError:
+                pass
+        log("alert spool: sent {}, requeued {}, dropped {}".format(
+            sent, len(requeue), len(entries) - sent - len(requeue)))
+    finally:
+        for _, fh in held:
+            fh.close()
 
 
 def react_eyes(chat_id, message_id):
