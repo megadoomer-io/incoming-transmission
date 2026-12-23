@@ -191,15 +191,49 @@ def test_rex_send_text_and_keys():
                      ("send-key", "-b", BLOCK, "esc")]
 
 
-def test_rex_capture_keeps_tail():
-    screen = "\n".join("line %d" % i for i in range(200))
-    b, calls = _rex({("capture",): _P(0, screen + "\n")})
+def test_rex_capture_reads_only_the_visible_tail():
+    screen = "".join("line %d\n" % i for i in range(200))
+    total = len(screen.encode())
+    replies = {
+        ("block", "call", "-b", BLOCK, "size"): _P(0, _json.dumps({"rows": 10, "columns": 20})),
+        ("block", "call", "-b", BLOCK, "format"): _P(0, _json.dumps(
+            {"content": "l", "id": 7, "total": total})),
+    }
+    b, calls = _rex(replies)
+
+    def exec_(*args):
+        calls.append(args)
+        if args[:5] == ("block", "call", "-b", BLOCK, "blob_read"):
+            req = _json.loads(args[5])
+            return _P(0, _json.dumps({"id": 7, "data": screen.encode()[req["offset"]:].decode(),
+                                      "total": total, "eof": True}))
+        for key, reply in replies.items():
+            if args[:len(key)] == key:
+                return reply
+        return _P(1, "")
+
+    b._exec_override = exec_
     out = b.capture(BLOCK)
-    assert out.splitlines()[-1] == "line 199"
-    assert len(out.splitlines()) == bridge_backend.RexBackend.CAPTURE_TAIL_LINES
-    assert calls == [("capture", "-b", BLOCK, "--trim")]
-    b, _ = _rex({("capture",): _P(1, "")})
+    assert out.splitlines() == ["line %d" % i for i in range(190, 200)]
+    fmt = [c for c in calls if c[4] == "format"][0]
+    assert _json.loads(fmt[5]) == {"format": "text", "trim": True, "max_bytes": 1}
+    assert not [c for c in calls if c[0] == "capture"]      # never the full scrollback
+
+
+def test_rex_capture_small_output_and_failures():
+    small = {("block", "call", "-b", BLOCK, "size"): _P(0, _json.dumps({"rows": 3})),
+             ("block", "call", "-b", BLOCK, "format"): _P(0, _json.dumps(
+                 {"content": "a\nb\nc\nd\n", "total": 8}))}
+    b, _ = _rex(small)
+    assert b.capture(BLOCK) == "b\nc\nd\n"
+    b, _ = _rex({("block", "call"): _P(1, "")})
     assert b.capture(BLOCK) == ""
+
+
+def test_rex_send_text_skips_enter_when_send_fails():
+    b, calls = _rex({("send",): _P(1, "")})
+    b.send_text(BLOCK, "TELEGRAM WAKE")
+    assert calls == [("send", "-b", BLOCK, "--", "TELEGRAM WAKE")]
 
 
 def test_rex_find_session_requires_claude_inside_live_block():

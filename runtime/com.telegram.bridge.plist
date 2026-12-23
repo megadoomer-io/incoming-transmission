@@ -27,6 +27,8 @@
 		<string>__REX__</string>
 		<key>TELEGRAM_BRIDGE_REX_SESSION</key>
 		<string>__REX_SESSION__</string>
+		<key>TELEGRAM_BRIDGE_REX_WRAPPER</key>
+		<string>__REX_WRAPPER__</string>
 	</dict>
 	<key>StandardOutPath</key>
 	<string>__STATE_DIR__/router.log</string>

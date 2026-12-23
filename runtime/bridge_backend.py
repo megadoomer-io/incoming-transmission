@@ -333,9 +333,10 @@ class RexBackend(SessionBackend):
 
     name = "rex"
     _KEYS = {KEY_ESCAPE: "esc", KEY_ENTER: "enter"}
-    # Wedge detection only reads the last few lines; capture returns the whole
-    # scrollback (no tail option), so keep just the end.
-    CAPTURE_TAIL_LINES = 60
+    # Fallback screen height when the block's size can't be read.
+    DEFAULT_ROWS = 50
+    # Most bytes one screen row can take (wide glyphs, box drawing).
+    ROW_BYTES = 4
 
     def __init__(self, exec_=None, rex_bin=REX_BIN, ppid_of=None):
         self.rex_bin = rex_bin
@@ -364,14 +365,7 @@ class RexBackend(SessionBackend):
         gone, unreachable, or the reply isn't JSON."""
         if not self._ok(handle):
             return None
-        proc = self._exec("block", "call", "-b", handle, "process")
-        if proc is None or proc.returncode != 0:
-            return None
-        try:
-            info = json.loads(proc.stdout or "")
-        except ValueError:
-            return None
-        return info if isinstance(info, dict) else None
+        return self._call_json(handle, "process")
 
     def find_session(self, reg):
         """The entry's block, only while claude_pid still runs inside it. A block
@@ -405,7 +399,10 @@ class RexBackend(SessionBackend):
     def send_text(self, handle, text):
         if not self._ok(handle):
             return
-        self._exec("send", "-b", handle, "--", text)
+        proc = self._exec("send", "-b", handle, "--", text)
+        # Enter after a failed send would submit whatever the owner had typed.
+        if proc is None or proc.returncode != 0:
+            return
         self._exec("send-key", "-b", handle, self._KEYS[KEY_ENTER])
 
     def send_key(self, handle, key):
@@ -413,14 +410,56 @@ class RexBackend(SessionBackend):
             return
         self._exec("send-key", "-b", handle, self._KEYS.get(key, key))
 
+    def _call_json(self, handle, method, args=None):
+        argv = ["block", "call", "-b", handle, method]
+        if args is not None:
+            argv.append(json.dumps(args))
+        proc = self._exec(*argv)
+        if proc is None or proc.returncode != 0:
+            return None
+        try:
+            out = json.loads(proc.stdout or "")
+        except ValueError:
+            return None
+        return out if isinstance(out, dict) else None
+
     def capture(self, handle):
+        """The visible screen: the last `rows` lines, like tmux capture-pane -p.
+        rex capture returns the whole scrollback (up to ~64 MiB), so read only the
+        tail: format with max_bytes=1 gives the result id and length, and blob_read
+        fetches the end of it. "" on any failure."""
         if not self._ok(handle):
             return ""
-        proc = self._exec("capture", "-b", handle, "--trim")
-        if proc is None or proc.returncode != 0:
+        size = self._call_json(handle, "size") or {}
+        rows = int(size.get("rows") or self.DEFAULT_ROWS)
+        cols = int(size.get("columns") or 200)
+        head = self._call_json(handle, "format",
+                               {"format": "text", "trim": True, "max_bytes": 1})
+        if head is None:
             return ""
-        lines = (proc.stdout or "").splitlines()
-        return "\n".join(lines[-self.CAPTURE_TAIL_LINES:]) + ("\n" if lines else "")
+        if head.get("id") is None:
+            text, offset = head.get("content") or "", 0
+        else:
+            want = min(rows * (cols + 1) * self.ROW_BYTES, 960 * 1024)
+            offset = max(0, int(head.get("total") or 0) - want)
+            # blob_read may return less than asked before the end; keep reading.
+            parts, pos = [], offset
+            for _ in range(16):
+                tail = self._call_json(handle, "blob_read",
+                                       {"id": head["id"], "offset": pos, "max_bytes": want})
+                if tail is None:
+                    return ""
+                data = tail.get("data") or ""
+                parts.append(data)
+                pos += len(data.encode())
+                if tail.get("eof") or not data:
+                    break
+            text = "".join(parts)
+        lines = text.rstrip("\n").splitlines()
+        if offset > 0 and lines:
+            lines = lines[1:]                  # the read began mid-line
+        lines = lines[-rows:]
+        return "\n".join(lines) + ("\n" if lines else "")
 
     def describe(self, handle):
         info = self.block_process(handle) or {}

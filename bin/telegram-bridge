@@ -89,6 +89,7 @@ cmd_start() {
         -e "s|__SPAWN_BACKEND__|${TELEGRAM_BRIDGE_SPAWN_BACKEND:-tmux}|g" \
         -e "s|__REX__|${TELEGRAM_BRIDGE_REX:-}|g" \
         -e "s|__REX_SESSION__|${TELEGRAM_BRIDGE_REX_SESSION:-}|g" \
+        -e "s|__REX_WRAPPER__|${TELEGRAM_BRIDGE_REX_WRAPPER-$HOME/bin/with-env-layer}|g" \
         "$PLIST_SOURCE" > "$PLIST_DEST"
     # The rendered plist contains the bot token in plaintext. Lock it down so it
     # isn't world/group readable (LaunchAgents land 644 by default). A better fix

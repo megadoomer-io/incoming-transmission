@@ -103,11 +103,12 @@ else
     esac
 fi
 
-# Which terminal to open the session in. The router's /new passes
-# TELEGRAM_BRIDGE_SPAWN_BACKEND. A compaction rollover (--attach) stays in the
-# terminal of the session it replaces, read from that topic's registry entry.
-BACKEND="${TELEGRAM_BRIDGE_SPAWN_BACKEND:-}"
-if [ -z "$BACKEND" ] && [ -n "$ATTACH_THREAD" ]; then
+# Which terminal to open the session in. A compaction rollover (--attach) stays in
+# the terminal of the session it replaces, read from that topic's registry entry;
+# an inherited TELEGRAM_BRIDGE_SPAWN_BACKEND must not move it. Otherwise the
+# router's /new passes TELEGRAM_BRIDGE_SPAWN_BACKEND.
+BACKEND=""
+if [ -n "$ATTACH_THREAD" ]; then
     BACKEND="$(/usr/bin/python3 - "${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}/registry/$ATTACH_THREAD.json" <<'PY' 2>/dev/null || true
 import json, sys
 try:
@@ -118,7 +119,7 @@ print(e.get("backend") or ("rex" if e.get("rex_block") else "tmux"))
 PY
 )"
 fi
-[ -n "$BACKEND" ] || BACKEND=tmux
+[ -n "$BACKEND" ] || BACKEND="${TELEGRAM_BRIDGE_SPAWN_BACKEND:-tmux}"
 case "$BACKEND" in
     tmux|rex) ;;
     *) echo "telegram-spawn: unknown backend '$BACKEND' (tmux or rex)" >&2; exit 1 ;;
@@ -385,11 +386,16 @@ if [ "$BACKEND" = rex ]; then
     # A block in a new, unfocused window, running the command directly (no login
     # shell, for the same reason as the tmux pane). Keep the block id from --json:
     # labels aren't unique, so the id is the only safe handle.
+    # The child starts from the Rex server's env, which this script can't read, so
+    # strip Claude/Codeman markers and any tmux pane identity inside the child
+    # itself, just before claude starts.
+    # shellcheck disable=SC2016  # expanded by the child's sh, not here
+    STRIP=(/bin/sh -c 'for v in $(env | grep -oE "^(CLAUDECODE|CLAUDE_[A-Z_]+|AI_AGENT|CODEMAN_[A-Z_]+|TMUX|TMUX_PANE)=" | tr -d =); do unset "$v"; done; exec "$@"' telegram-spawn)
     LAUNCH=()
     if [ -n "$REX_WRAPPER" ] && [ -x "$REX_WRAPPER" ]; then
         LAUNCH+=("$REX_WRAPPER")
     fi
-    LAUNCH+=(/usr/bin/env "${ENV_WRAP[@]}" "$CLAUDE_BIN" "${CLAUDE_FLAGS[@]}" -- "$prompt")
+    LAUNCH+=("${STRIP[@]}" /usr/bin/env "${ENV_WRAP[@]}" "$CLAUDE_BIN" "${CLAUDE_FLAGS[@]}" -- "$prompt")
     REX_ARGS=(run --json --focus=false --shell=none --label "$win" -c "$dir")
     [ -n "$REX_SESSION" ] && REX_ARGS+=(-s "$REX_SESSION")
     set +e
@@ -450,8 +456,14 @@ CLAUDE_PID=""
 if [ "$BACKEND" = rex ]; then
     # No pane option to stamp: the registry's rex_block is the binding. claude_pid
     # is the block's child, the process the router's liveness walk anchors on.
-    CLAUDE_PID="$("$REX_BIN" --autostart=false block call -b "$REX_BLOCK_ID" process 2>/dev/null \
-        | /usr/bin/python3 -c 'import json,sys; print((json.load(sys.stdin).get("child") or {}).get("pid") or "")' 2>/dev/null || true)"
+    # The child may not be forked yet when rex run returns; poll briefly.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        CLAUDE_PID="$("$REX_BIN" --autostart=false block call -b "$REX_BLOCK_ID" process 2>/dev/null \
+            | /usr/bin/python3 -c 'import json,sys; print((json.load(sys.stdin).get("child") or {}).get("pid") or "")' 2>/dev/null || true)"
+        [ -n "$CLAUDE_PID" ] && break
+        sleep 0.5
+    done
+    [ -n "$CLAUDE_PID" ] || echo "telegram-spawn: WARNING no process in Rex block $REX_BLOCK_ID yet; the router can't wake this session until it is rebound" >&2
 elif [ -n "$PANE_ID" ]; then
     CLAUDE_PID="$("${TMUX_CMD[@]}" display-message -p -t "$PANE_ID" '#{pane_pid}' 2>/dev/null || true)"
     "${TMUX_CMD[@]}" set-option -p -t "$PANE_ID" @telegram_thread_id "$THREAD_ID" 2>/dev/null || true

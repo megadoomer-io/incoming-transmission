@@ -309,7 +309,7 @@ into `~/.local/state/telegram-bridge/state.json` on first contact with the bot.
 | `TELEGRAM_BRIDGE_SPAWN_BACKEND` | where `/new` opens sessions: `tmux` (default) or `rex`; baked in the same way. A compaction rollover stays in the replaced session's terminal |
 | `TELEGRAM_BRIDGE_REX` | path to the `rex` CLI (default `~/.local/bin/rex` if present, else `rex` on `PATH`); baked in the same way |
 | `TELEGRAM_BRIDGE_REX_SESSION` | Rex session that Rex spawns open blocks in (default: Rex's own choice); baked in the same way |
-| `TELEGRAM_BRIDGE_REX_WRAPPER` | command a Rex spawn runs claude through to load the `~/env` credential layer (default `~/bin/with-env-layer` if executable; set empty to skip) |
+| `TELEGRAM_BRIDGE_REX_WRAPPER` | command a Rex spawn runs claude through to load the `~/env` credential layer (default `~/bin/with-env-layer` if executable; set empty to skip); baked in the same way |
 
 ## Daemon control
 

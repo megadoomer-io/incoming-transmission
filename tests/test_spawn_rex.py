@@ -46,7 +46,8 @@ def _setup(tmp_path, prior_entry):
     state = tmp_path / "state"
     (state / "registry").mkdir(parents=True)
     (state / "state.json").write_text(json.dumps({"chat_id": -100123}))
-    (state / "registry" / "9001.json").write_text(json.dumps(prior_entry))
+    if prior_entry is not None:
+        (state / "registry" / "9001.json").write_text(json.dumps(prior_entry))
     for name, body in (("rex", _FAKE_REX), ("tmux", _FAKE_TMUX),
                        ("claude", "#!/usr/bin/env bash\n")):
         f = tmp_path / name
@@ -95,22 +96,25 @@ def test_rollover_of_rex_session_spawns_rex_block(tmp_path):
     rexlog = (tmp_path / "rex.log").read_text()
     assert ("--autostart=false run --json --focus=false --shell=none --label tg-work -c "
             + str(workdir)) in rexlog
-    assert str(Path(env["HOME"]) / "bin" / "with-env-layer") + " /usr/bin/env" in rexlog
+    assert str(Path(env["HOME"]) / "bin" / "with-env-layer") + " /bin/sh -c" in rexlog
+    assert "TMUX|TMUX_PANE" in rexlog                    # child strips pane identity
+    assert "telegram-spawn /usr/bin/env" in rexlog
     assert "TELEGRAM_BRIDGE_THREAD_ID=9001" in rexlog
     assert "--autostart=false block call -b " + BLOCK + " process" in rexlog
     assert not (tmp_path / "tmux.log").exists()       # no tmux call at all
 
 
-def test_explicit_backend_overrides_registry_and_session_flag(tmp_path):
-    env, state, workdir = _setup(tmp_path, {"thread_id": 9001, "spawned": False})
+def test_backend_env_applies_without_a_registry_entry(tmp_path):
+    # The /new case (no prior entry): TELEGRAM_BRIDGE_SPAWN_BACKEND decides.
+    env, state, workdir = _setup(tmp_path, None)
     env.update(TELEGRAM_BRIDGE_SPAWN_BACKEND="rex", TELEGRAM_BRIDGE_REX_SESSION="work",
                TELEGRAM_BRIDGE_REX_WRAPPER="")
     r = _spawn(env, workdir)
     assert r.returncode == 0, r.stderr
     rexlog = (tmp_path / "rex.log").read_text()
-    assert " -s work -- /usr/bin/env" in rexlog          # session flag, no wrapper
+    assert " -s work -- /bin/sh -c" in rexlog            # session flag, no wrapper
     reg = json.loads((state / "registry" / "9001.json").read_text())
-    assert reg["rex_block"] == BLOCK and reg["spawned"] is False
+    assert reg["rex_block"] == BLOCK
 
 
 def test_rollover_of_tmux_session_stays_tmux(tmp_path):
@@ -121,7 +125,7 @@ def test_rollover_of_tmux_session_stays_tmux(tmp_path):
 
 
 def test_unknown_backend_is_refused(tmp_path):
-    env, _, workdir = _setup(tmp_path, {"thread_id": 9001})
+    env, _, workdir = _setup(tmp_path, None)
     env["TELEGRAM_BRIDGE_SPAWN_BACKEND"] = "screen"
     r = _spawn(env, workdir)
     assert r.returncode == 1 and "unknown backend" in r.stderr
@@ -135,3 +139,20 @@ def test_rex_run_without_block_id_fails_cleanly(tmp_path):
     assert r.returncode == 1 and "no block id" in r.stderr
     reg = json.loads((state / "registry" / "9001.json").read_text())
     assert reg["rex_block"] == "block:old"               # registry untouched
+
+
+def test_rollover_ignores_inherited_backend_env(tmp_path):
+    # A tmux session's rollover stays tmux even if the shell exported rex.
+    env, _, workdir = _setup(tmp_path, {"thread_id": 9001, "backend": "tmux", "pane_id": "%1"})
+    env["TELEGRAM_BRIDGE_SPAWN_BACKEND"] = "rex"
+    _spawn(env, workdir)
+    assert not (tmp_path / "rex.log").exists()
+
+
+def test_missing_child_pid_warns(tmp_path):
+    env, state, workdir = _setup(
+        tmp_path, {"thread_id": 9001, "backend": "rex", "rex_block": "block:old"})
+    (tmp_path / "rex").write_text(_FAKE_REX.replace('"child": {"pid": 4343}', '"child": null'))
+    r = _spawn(env, workdir)
+    assert r.returncode == 0 and "no process in Rex block" in r.stderr
+    assert json.loads((state / "registry" / "9001.json").read_text())["claude_pid"] is None
