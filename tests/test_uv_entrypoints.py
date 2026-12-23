@@ -13,6 +13,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -93,7 +94,8 @@ def test_shell_https_heredocs_run_through_bridge_tls():
 
 
 def test_bridge_tls_runs_stdin_code_with_args(tmp_path):
-    r = subprocess.run(["uv", "run", "--script", "--quiet", str(ROOT / "runtime" / "bridge_tls.py"),
+    uv = shutil.which("uv") or pytest.skip("uv not installed")
+    r = subprocess.run([uv, "run", "--script", "--quiet", str(ROOT / "runtime" / "bridge_tls.py"),
                         "-", "a", "b"],
                        input="import sys, ssl\nprint(sys.argv, __name__)\nsys.exit(3)\n",
                        capture_output=True, text=True, timeout=60)
@@ -213,16 +215,18 @@ def test_launcher_forwards_sigterm_to_uv(shell, tmp_path):
     assert marker.exists()
 
 
-# The AskUserQuestion MCP server starts once per session, not per tool call, and
-# its mcp dependency tree needs a network resolve to lock.
-UNLOCKED_OK = {"telegram-auq-mcp.py"}
+def _norm(req):
+    """A requirement string with whitespace dropped and specifiers sorted."""
+    req = re.sub(r"\s+", "", req)
+    name = re.match(r"[A-Za-z0-9._-]+", req).group(0)
+    return name + ",".join(sorted(filter(None, req[len(name):].split(","))))
 
 
 def _requirements(text):
-    """PEP 723 dependencies of a script, as a sorted list of strings."""
-    tomllib = pytest.importorskip("tomllib")
-    meta = "".join(line[2:] + "\n" for line in _metadata(text).splitlines())
-    return sorted(tomllib.loads(meta).get("dependencies", []))
+    """PEP 723 dependencies of a script, normalized and sorted."""
+    m = re.search(r"dependencies = \[(.*?)\]", _metadata(text).replace("\n#", "\n"), re.S)
+    deps = re.findall(r'"([^"]+)"', re.sub(r"#.*", "", m.group(1))) if m else []
+    return sorted(_norm(d) for d in deps)
 
 
 @pytest.mark.parametrize(
@@ -231,12 +235,10 @@ def test_scripts_with_dependencies_are_locked(path):
     # Without a lock, uv revalidates the index on runs whose HTTP cache has gone
     # stale, so a hook stalls ~10s (then fails) whenever PyPI is unreachable.
     tomllib = pytest.importorskip("tomllib")
-    if path.name in UNLOCKED_OK:
-        pytest.skip("locked separately; see UNLOCKED_OK")
     lock = path.with_name(path.name + ".lock")
     assert lock.exists(), "run: uv lock --script {}".format(path.relative_to(ROOT))
     manifest = tomllib.loads(lock.read_text())["manifest"]["requirements"]
-    locked = sorted("{}{}".format(r["name"], r.get("specifier", "")) for r in manifest)
+    locked = sorted(_norm("{}{}".format(r["name"], r.get("specifier", ""))) for r in manifest)
     assert locked == _requirements(path.read_text()), "stale lock: re-run uv lock --script"
 
 
@@ -251,3 +253,29 @@ def test_permission_hook_error_fails_closed_only_in_spawns(spawned):
         assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
     else:
         assert r.stdout == ""
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
+def test_hook_exits_zero_with_stdin_closed(shell, path, tmp_path):
+    uv = _fake_uv(tmp_path, "exit 0\n")
+    r = subprocess.run("{} {} 0<&-".format(shell, path), shell=True, capture_output=True,
+                       text=True, timeout=30, env=_env(TELEGRAM_BRIDGE_UV=uv))
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_spawned_deny_without_a_temp_file(shell, tmp_path):
+    # No temp file means no captured output; any failure still denies in a spawn.
+    uv = _fake_uv(tmp_path, "echo Traceback >&2\nexit 1\n")
+    r = _run_hook(shell, PERMISSION_HOOK, uv, TELEGRAM_BRIDGE_SPAWNED="1",
+                  TMPDIR=str(tmp_path / "missing"))
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_launcher_leaves_no_temp_file(shell, tmp_path):
+    tmp = tmp_path / "t"
+    tmp.mkdir()
+    r = _run_hook(shell, PERMISSION_HOOK, _fake_uv(tmp_path, "echo hi\n"), TMPDIR=str(tmp))
+    assert r.stdout == "hi\n" and list(tmp.iterdir()) == []

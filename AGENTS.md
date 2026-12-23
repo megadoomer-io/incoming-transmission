@@ -62,14 +62,16 @@ redeployed (see below).
 The live install in `~/.telegram-bridge/` is a copy, not a link. `install.sh` is for
 first-time setup and templating; for an incremental change:
 
-- **Runtime `.py` / `.tmpl` files**: `cp` from `runtime/` to `~/.telegram-bridge/`.
+- **Runtime `.py` / `.tmpl` / `.lock` files**: copy from `runtime/` to
+  `~/.telegram-bridge/` by rename (`cp f dest.tmp && mv dest.tmp dest`; see below).
   `bridge_resolve.py` must sit beside the permission hook, the AUQ MCP server and
   `telegram-alert.py`, which `import bridge_resolve` and find it because Python
   puts the script's own directory on `sys.path` when run by absolute path (uv's
   `run --script` keeps that). `bridge_tls.py` must sit beside every HTTPS entry
   point (router, hooks, AUQ MCP, `bridge_bind.py`), which import it from their
-  `__main__` block; a missing one makes the alert hook go quiet and the permission
-  hook abstain. The hook files start with a `#!/bin/sh` launcher that calls uv
+  `__main__` block, and beside `telegram-send.sh` and `telegram-spawn.sh`, which run
+  their inline Python through it. A missing one makes the alert hook go quiet and
+  the permission hook abstain (deny, in a `/new` spawn). The hook files start with a `#!/bin/sh` launcher that calls uv
   and always exits 0 (README "Hook launcher"); keep it when editing their headers.
   Copy each script's `.py.lock` with it, and re-run `uv lock --script <file>` after
   changing its inline dependencies.

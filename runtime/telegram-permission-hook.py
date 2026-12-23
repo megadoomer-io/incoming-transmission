@@ -8,8 +8,9 @@
 # can't start or resolve (exit 2 = "block" to a PreToolUse hook) never stops a
 # session. See README "Hook launcher" for the rest.
 {
-    exec 3<&0
-    pid= sig=
+    command exec 3<&0 2>/dev/null || exec 3</dev/null
+    pid= sig= out=
+    trap 'rm -f "$out"' EXIT
     trap 'sig=1; [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null' HUP INT TERM
     out=$(mktemp "${TMPDIR:-/tmp}/telegram-hook.XXXXXX" 2>/dev/null) || out=
     if [ -n "$out" ]; then
@@ -18,18 +19,18 @@
         "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@" <&3 3<&- &
     fi
     pid=$!
+    [ -n "$sig" ] && kill -TERM "$pid" 2>/dev/null
     wait "$pid"; rc=$?
     while [ -n "$sig" ] && [ "$rc" -gt 128 ]; do sig=; wait "$pid"; rc=$?; done
+    pid=
     said=
     if [ -n "$out" ]; then
         [ -s "$out" ] && said=1
-        cat "$out"; rm -f "$out"
+        cat "$out"
     fi
     # A spawned session runs dontAsk with no prompt to fall back to: fail closed.
     if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
-        case "$out:$rc" in
-            ?*:*|:2|:126|:127) printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}' ;;
-        esac
+        printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}'
     fi
     exit 0
 }
@@ -417,7 +418,7 @@ def perm_keyboard(thread_id):
 def main():
     token = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN")
     if not token:
-        abstain()
+        fail_safe("bridge permission hook has no bot token")
 
     try:
         payload = json.load(sys.stdin)

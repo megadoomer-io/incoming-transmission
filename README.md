@@ -195,7 +195,7 @@ Each Python entry point is a [PEP 723](https://peps.python.org/pep-0723/) script
 run by `uv run --script` (directly from the shebang, or through the hook launcher
 below) and calls `truststore.inject_into_ssl()` before
 any HTTPS request (`runtime/bridge_tls.py`); the shell helpers run their Python
-through `uv run --with truststore`. Without that, whichever Python comes first on
+through `bridge_tls.py` run as a locked script (`uv run --script bridge_tls.py - ARGS`). Without that, whichever Python comes first on
 `PATH` decides which CAs are trusted: python.org and uv-managed builds don't read the
 macOS keychain, so behind a TLS-inspecting proxy they fail with `self-signed
 certificate in certificate chain`. truststore uses the macOS Security framework,
