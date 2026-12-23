@@ -131,13 +131,20 @@ def test_stop_telegram_mcp_counts_as_sent(alert, tmp_path):
                               "transcript_path": tp}) is None
 
 
-def test_stop_debounced_per_session(alert, tmp_path):
-    tp = _transcript(tmp_path, [_user("go"), _assistant(_text("done"))])
-    p = {"hook_event_name": "Stop", "session_id": "s4", "transcript_path": tp}
+def _uprompt(text, uuid):
+    return dict(_user(text), uuid=uuid)
+
+
+def test_stop_alerts_once_per_turn(alert, tmp_path):
+    p = {"hook_event_name": "Stop", "session_id": "s4",
+         "transcript_path": _transcript(tmp_path, [_uprompt("go", "u1"), _assistant(_text("a"))])}
     assert alert.build_alert(p, now=10_000) is not None
-    assert alert.build_alert(p, now=10_000 + 60) is None               # within 10 min
-    assert alert.build_alert(dict(p, session_id="other"), now=10_060) is not None
-    assert alert.build_alert(p, now=10_000 + 601) is not None          # window passed
+    assert alert.build_alert(p, now=10_005) is None                    # same turn again
+    assert alert.build_alert(dict(p, session_id="other"), now=10_005) is not None
+    # A new turn a minute later alerts: no time window on Done.
+    p["transcript_path"] = _transcript(tmp_path, [_uprompt("go", "u1"), _assistant(_text("a")),
+                                                  _uprompt("more", "u2"), _assistant(_text("b"))])
+    assert alert.build_alert(p, now=10_060) is not None
 
 
 def test_stop_hook_active_is_ignored(alert, tmp_path):
@@ -173,7 +180,7 @@ def test_token_ignores_session_env(alert, tmp_path, monkeypatch):
 def _run_main(alert, monkeypatch, payload, thread="2200", token="tok", sent=True,
               nested=False):
     monkeypatch.setattr(alert.bridge_resolve, "resolve", lambda env=None: thread)
-    monkeypatch.setattr(alert, "is_nested_claude", lambda: nested)
+    monkeypatch.setattr(alert, "owns_topic", lambda tid: not nested)
     monkeypatch.setattr(alert, "read_host_token", lambda: token)
     monkeypatch.setattr(alert, "read_chat_id", lambda: -100)
     calls = []
@@ -183,29 +190,29 @@ def _run_main(alert, monkeypatch, payload, thread="2200", token="tok", sent=True
     return calls
 
 
-IDLE = {"hook_event_name": "Notification", "notification_type": "elicitation_dialog",
+ELICIT = {"hook_event_name": "Notification", "notification_type": "elicitation_dialog",
         "message": "waiting", "cwd": "/w/proj"}
 
 
 def test_main_sends_with_host_token(alert, monkeypatch):
-    calls = _run_main(alert, monkeypatch, IDLE)
+    calls = _run_main(alert, monkeypatch, ELICIT)
     assert calls == [("tok", -100, 2200, "❓ Needs your input in proj")]
     assert not os.path.exists(alert.SPOOL)
 
 
 def test_main_spools_on_send_failure(alert, monkeypatch):
-    _run_main(alert, monkeypatch, IDLE, sent=False)
+    _run_main(alert, monkeypatch, ELICIT, sent=False)
     rec = json.loads(Path(alert.SPOOL).read_text())
     assert rec == {"ts": 5000, "thread_id": 2200, "text": "❓ Needs your input in proj"}
 
 
 def test_main_spools_without_token(alert, monkeypatch):
-    calls = _run_main(alert, monkeypatch, IDLE, token="")
+    calls = _run_main(alert, monkeypatch, ELICIT, token="")
     assert calls == [] and Path(alert.SPOOL).exists()
 
 
 def test_main_abstains_without_topic(alert, monkeypatch):
-    calls = _run_main(alert, monkeypatch, IDLE, thread=None)
+    calls = _run_main(alert, monkeypatch, ELICIT, thread=None)
     assert calls == [] and not os.path.exists(alert.SPOOL)
 
 
@@ -316,7 +323,7 @@ def test_notification_without_type_does_not_alert(alert):
 
 
 def test_elicitation_alert_debounced(alert, tmp_path):
-    p = dict(IDLE, session_id="s9")
+    p = dict(ELICIT, session_id="s9")
     assert alert.build_alert(p, now=50_000) is not None
     assert alert.build_alert(p, now=50_030) is None
     # Stop keeps its own window.
@@ -333,7 +340,7 @@ def test_reading_the_send_script_is_not_a_reply(alert, tmp_path):
 
 
 def test_non_numeric_thread_abstains(alert, monkeypatch):
-    calls = _run_main(alert, monkeypatch, IDLE, thread="general")
+    calls = _run_main(alert, monkeypatch, ELICIT, thread="general")
     assert calls == [] and not os.path.exists(alert.SPOOL)
 
 
@@ -392,7 +399,7 @@ def test_send_alert_classifies_errors(router, monkeypatch):
 # --- nested claude guard ----------------------------------------------------------
 
 def test_main_abstains_in_nested_claude(alert, monkeypatch):
-    calls = _run_main(alert, monkeypatch, IDLE, nested=True)
+    calls = _run_main(alert, monkeypatch, ELICIT, nested=True)
     assert calls == [] and not os.path.exists(alert.SPOOL)
 
 
@@ -401,18 +408,63 @@ def _table(*rows):
     return {pid: (ppid, comm) for pid, ppid, comm in rows}
 
 
-def test_nested_claude_detection(alert):
+def _reg(tmp_path, tid, claude_pid):
+    d = tmp_path / "registry"
+    d.mkdir(exist_ok=True)
+    (d / ("%d.json" % tid)).write_text(json.dumps({"thread_id": tid, "claude_pid": claude_pid}))
+    return str(d)
+
+
+def test_owns_topic_spawned_claude_is_the_pane_process(alert, tmp_path):
+    reg = _reg(tmp_path, 7, 30)
+    tree = _table((10, 1, "tmux"), (30, 10, "claude"), (40, 30, "python3"))
+    assert alert.owns_topic(7, 40, tree, reg) is True
+    child = _table((10, 1, "tmux"), (30, 10, "claude"), (31, 30, "zsh"),
+                   (32, 31, "claude"), (40, 32, "python3"))
+    assert alert.owns_topic(7, 40, child, reg) is False
+
+
+def test_owns_topic_shell_wrapped_pane(alert, tmp_path):
+    reg = _reg(tmp_path, 7, 20)
+    tree = _table((10, 1, "tmux"), (20, 10, "zsh"), (30, 20, "claude"), (40, 30, "python3"))
+    assert alert.owns_topic(7, 40, tree, reg) is True
+    child = _table((10, 1, "tmux"), (20, 10, "zsh"), (30, 20, "claude"), (31, 30, "zsh"),
+                   (32, 31, "claude"), (40, 32, "python3"))
+    assert alert.owns_topic(7, 40, child, reg) is False
+
+
+def test_owns_topic_reparented_child(alert, tmp_path):
+    # `nohup claude -p &` whose shell exited: the child hangs off pid 1.
+    reg = _reg(tmp_path, 7, 30)
+    tree = _table((10, 1, "tmux"), (30, 10, "claude"), (32, 1, "claude"), (40, 32, "python3"))
+    assert alert.owns_topic(7, 40, tree, reg) is False
+    # Same tree with no registry entry: the structural check can't tell, so it posts.
+    assert alert.owns_topic(7, 40, tree, str(tmp_path / "none")) is True
+
+
+def test_owns_topic_unrecorded_uses_structure(alert, tmp_path):
+    none = str(tmp_path / "none")
     top = _table((10, 1, "tmux"), (20, 10, "zsh"), (30, 20, "claude"), (40, 30, "python3"))
-    assert alert.is_nested_claude(40, top) is False
-    child = _table((10, 1, "tmux"), (20, 10, "zsh"), (30, 20, "claude"),
-                   (31, 30, "zsh"), (32, 31, "claude"), (40, 32, "python3"))
-    assert alert.is_nested_claude(40, child) is True
-    assert alert.is_nested_claude(40, _table((40, 1, "python3"))) is False
+    assert alert.owns_topic(7, 40, top, none) is True
+    child = _table((10, 1, "tmux"), (30, 10, "claude"), (31, 30, "zsh"),
+                   (32, 31, "claude"), (40, 32, "python3"))
+    assert alert.owns_topic(7, 40, child, none) is False
+
+
+def test_owns_topic_fails_closed_without_claude(alert, tmp_path):
+    assert alert.owns_topic(7, 40, _table((40, 1, "node")), str(tmp_path)) is False
+
+
+def test_session_label_prefers_project_dir(alert, tmp_path):
+    tp = _transcript(tmp_path, [_user("go")])
+    p = {"hook_event_name": "Stop", "session_id": "lbl", "transcript_path": tp,
+         "cwd": "/src/repo/tests"}
+    assert alert.build_alert(p, env={"CLAUDE_PROJECT_DIR": "/src/repo"}) == "✅ Done in repo"
 
 
 def test_missing_sibling_modules_abstain(alert, monkeypatch):
     monkeypatch.setattr(alert, "bridge_resolve", None)
-    alert.main(stdin=io.StringIO(json.dumps(IDLE)), now=1)
+    alert.main(stdin=io.StringIO(json.dumps(ELICIT)), now=1)
     assert not os.path.exists(alert.SPOOL)
 
 

@@ -63,13 +63,15 @@ The live install in `~/.telegram-bridge/` is a copy, not a link. `install.sh` is
 first-time setup and templating; for an incremental change:
 
 - **Runtime `.py` / `.tmpl` files**: `cp` from `runtime/` to `~/.telegram-bridge/`.
-  `bridge_resolve.py` must sit beside the permission hook and the AUQ MCP server,
-  which `import bridge_resolve` and find it because Python puts the script's own
-  directory on `sys.path` when run by absolute path. `bridge_resolve.py`,
-  `bridge_bind.py` and the router all `import bridge_backend`, so copy
-  `bridge_backend.py` with (or before) any of them; a missing one makes every hook
-  and the router fail at import. To test a sibling import, run the
-  script by absolute path; `importlib.exec_module` doesn't add that directory.
+  `bridge_resolve.py` must sit beside the permission hook, the AUQ MCP server and
+  `telegram-alert.py`, which `import bridge_resolve` and find it because Python
+  puts the script's own directory on `sys.path` when run by absolute path.
+  `bridge_resolve.py`, `bridge_bind.py` and the router all `import bridge_backend`,
+  and `telegram-alert.py` also imports `bridge_bind`, so copy `bridge_backend.py`
+  with (or before) any of them. A missing one makes the hooks and the router fail
+  at import; the alert hook instead goes quiet, with one line on stderr. To test a
+  sibling import, run the script by absolute path; `importlib.exec_module` doesn't
+  add that directory.
 - **The router** (`telegram-router.py`) is a launchd daemon (`com.telegram.bridge`,
   `KeepAlive`). After copying it, restart it:
   `launchctl kickstart -k gui/$(id -u)/com.telegram.bridge`. A clean start logs

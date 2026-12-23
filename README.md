@@ -208,17 +208,18 @@ the skill):
            "command": "~/.telegram-bridge/telegram-alert.py" } ] } ] } }
    ```
    It alerts only in bridged sessions, once per event. "Done" fires at Stop when a
-   turn ends without replying in its topic. Claude Code's idle prompt never alerts:
-   it fires about a minute after the same turn end, so it would repeat "Done".
-   "Blocked" fires for an elicitation dialog, which waits mid-turn (permission
-   prompts and AskUserQuestion are already forwarded). Alerts name the session by
-   its working directory and never include message content ("✅ Done in
-   incoming-transmission"). A `claude -p` that a bridged session runs inherits the
-   session's topic variables; the hook skips any claude started under another
-   claude, so it never posts to the parent's topic. Each kind goes out at most
-   once per 10 minutes per session. The bot token comes from this host's router
-   config, not the session env, so keyboard-started sessions alert too: the rendered launchd plist while the
-   router is installed, else a `~/.telegram-bridge/bridge.env` file (mode 600) with a
+   turn ends without replying in its topic, once per turn. Claude Code's idle
+   prompt never alerts: it fires about a minute after the same turn end, so it
+   would repeat "Done". "Blocked" fires for an elicitation dialog, which waits
+   mid-turn, at most once per 10 minutes per session (permission prompts and
+   AskUserQuestion are already forwarded). Alerts name the session by its project
+   directory and never include message content ("✅ Done in incoming-transmission").
+   A `claude -p` that a bridged session runs inherits the session's topic
+   variables, so the hook posts only when its claude is the one recorded for the
+   topic (this needs the native `claude` binary). The bot token comes from this
+   host's router config, not the session env, so keyboard-started sessions alert
+   too: the rendered launchd plist while the router is installed, else a
+   `~/.telegram-bridge/bridge.env` file (mode 600) with a
    `TELEGRAM_BRIDGE_BOT_TOKEN=...` line, which you create. The send has a 3s
    timeout. On failure the alert is spooled to
    `~/.local/state/telegram-bridge/alert-spool.jsonl`, and the router sends it on its
