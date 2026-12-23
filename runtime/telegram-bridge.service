@@ -1,0 +1,37 @@
+# ----------------------------------------------------------------------------
+# "THE BEER-WARE LICENSE" (Revision 42):
+# Mike Dougherty owns this file. As long as you retain this notice you
+# can do whatever you want with this stuff. If we meet some day, and you think
+# this stuff is worth it, you can buy me a beer in return.
+# ----------------------------------------------------------------------------
+#
+# systemd --user unit template for the router on Linux. `telegram-bridge start`
+# renders it into ~/.config/systemd/user/. A user unit (not a system unit) so the
+# router inherits XDG_RUNTIME_DIR and the rex CLI finds the user's personal server.
+
+[Unit]
+Description=incoming-transmission Telegram bridge router
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 __HOME__/.telegram-bridge/telegram-router.py
+# The bot token lives here (mode 0600), not in the unit.
+EnvironmentFile=__HOME__/.telegram-bridge/bridge.env
+Environment="TELEGRAM_BRIDGE_TMUX_SOCKET=__TMUX_SOCKET__"
+Environment="TELEGRAM_BRIDGE_TMUX_SESSION=__TMUX_SESSION__"
+Environment="TELEGRAM_BRIDGE_SPAWN_BACKEND=__SPAWN_BACKEND__"
+Environment="TELEGRAM_BRIDGE_REX=__REX__"
+Environment="TELEGRAM_BRIDGE_REX_SESSION=__REX_SESSION__"
+Environment="TELEGRAM_BRIDGE_REX_WRAPPER=__REX_WRAPPER__"
+# The runtime defaults these to Homebrew paths.
+Environment="TELEGRAM_BRIDGE_TMUX=__TMUX_BIN__"
+Environment="TELEGRAM_BRIDGE_CLAUDE=__CLAUDE_BIN__"
+# Never start a stray Rex server; the bridge only talks to one that is running.
+Environment="REX_AUTOSTART=0"
+Restart=always
+RestartSec=5
+StandardOutput=append:__STATE_DIR__/router.log
+StandardError=append:__STATE_DIR__/router.log
+
+[Install]
+WantedBy=default.target

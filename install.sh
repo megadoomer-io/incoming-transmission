@@ -6,7 +6,7 @@
 # this stuff is worth it, you can buy me a beer in return.
 # ----------------------------------------------------------------------------
 #
-# incoming-transmission installer (macOS / launchd).
+# incoming-transmission installer (macOS / launchd, Linux / systemd --user).
 #
 # Lays the runtime files into ~/.telegram-bridge, the control CLI into
 # ~/.local/bin, and renders the MCP config. It does NOT start the daemon or edit
@@ -19,7 +19,13 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${INCOMING_TRANSMISSION_PREFIX:-$HOME/.telegram-bridge}"
 BIN_DIR="${INCOMING_TRANSMISSION_BIN:-$HOME/.local/bin}"
 STATE_DIR="${INCOMING_TRANSMISSION_STATE:-$HOME/.local/state/telegram-bridge}"
-UV_BIN="${INCOMING_TRANSMISSION_UV:-$(command -v uv || echo /opt/homebrew/bin/uv)}"
+OS="$(uname -s)"
+if [ "$OS" = "Linux" ]; then
+    UV_FALLBACK="$HOME/.local/bin/uv"
+else
+    UV_FALLBACK=/opt/homebrew/bin/uv
+fi
+UV_BIN="${INCOMING_TRANSMISSION_UV:-$(command -v uv || echo "$UV_FALLBACK")}"
 
 echo "incoming-transmission installer"
 echo "  repo:   $REPO_DIR"
@@ -39,6 +45,8 @@ for f in "$REPO_DIR"/runtime/*; do
     case "$base" in
         *.template|*.example|*.example.txt|*.example.json) continue ;;
         permissions.json) continue ;;   # spawned-session posture; seeded below, never clobbered
+        com.telegram.bridge.plist) [ "$OS" = "Linux" ] && continue ;;
+        telegram-bridge.service) [ "$OS" = "Linux" ] || continue ;;
     esac
     cp "$f" "$PREFIX/$base"
     echo "installed $PREFIX/$base"
@@ -115,6 +123,26 @@ echo "installed $PREFIX/telegram-self-register.py"
 cat <<EOF
 
 Done. Next steps (not automated — you stay in control):
+EOF
+if [ "$OS" = "Linux" ]; then
+cat <<EOF
+
+1. Create a Telegram bot via @BotFather, then put its token in an env file only
+   you can read (the daemon and the alert hook both read it). read -s keeps the
+   token out of shell history:
+     read -rs t; (umask 077; printf 'TELEGRAM_BRIDGE_BOT_TOKEN=%s\n' "\$t" > $PREFIX/bridge.env)
+   Use a separate bot (and group) per host: one bot has one getUpdates reader.
+
+2. Lock the bridge to your Telegram username:
+     export TELEGRAM_BRIDGE_ALLOWED_USERNAME="your_tg_handle"
+
+3. Let your user services run without a login session, then start the router
+   (renders + enables the systemd --user unit):
+     loginctl enable-linger \$USER   # may need sudo; check: loginctl show-user \$USER -p Linger
+     telegram-bridge start
+EOF
+else
+cat <<EOF
 
 1. Create a Telegram bot via @BotFather, then export its token:
      export TELEGRAM_BRIDGE_BOT_TOKEN="123456:ABC..."
@@ -125,6 +153,9 @@ Done. Next steps (not automated — you stay in control):
 
 3. Start the router daemon (renders + loads the launchd plist):
      telegram-bridge start
+EOF
+fi
+cat <<EOF
 
 4. Add the bot to a Telegram group with TOPICS enabled, make it an admin,
    then send the bot any message once to bootstrap (captures chat_id + user_id).

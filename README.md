@@ -128,8 +128,7 @@ compaction handoff (PAK transfer), and the Tier-2 permission round-trip.
 
 ## Requirements
 
-- macOS (launchd). Linux support is a documented TODO — the runtime is portable
-  (pure stdlib), only the installer/service layer is macOS-specific.
+- macOS (launchd) or Linux (a `systemd --user` unit; see [Linux](#linux-systemd---user)).
 - Python 3 (system `/usr/bin/python3` is fine).
 - [Claude Code](https://claude.com/claude-code).
 - `tmux` (for `/new` spawns) and `uv` (only for the optional AskUserQuestion MCP).
@@ -150,8 +149,38 @@ cd incoming-transmission
 `install.sh` lays the runtime into `~/.telegram-bridge`, the control CLI into
 `~/.local/bin`, and renders the MCP config. It does **not** start the daemon or
 edit your Claude Code settings — it prints the exact next steps. Then follow the
-printed checklist (bot token, username, `telegram-bridge start`, bootstrap message,
+Printed checklist (bot token, username, `telegram-bridge start`, bootstrap message,
 Claude Code wiring).
+
+### Linux (systemd --user)
+
+On Linux, `telegram-bridge start` renders a `systemd --user` unit into
+`${XDG_CONFIG_HOME:-~/.config}/systemd/user/telegram-bridge.service` and enables it;
+`stop` disables and removes it. macOS is unchanged (launchd plist).
+
+- **User unit, not a system unit.** A system unit has no `XDG_RUNTIME_DIR`, so the
+  `rex` CLI can't find your personal Rex server. The unit also sets `REX_AUTOSTART=0`
+  so the router never starts a stray Rex server.
+- **Linger.** Without it, user services stop when your last login session ends. Turn
+  it on once (it may need `sudo`), and check it:
+  ```bash
+  loginctl enable-linger "$USER"
+  loginctl show-user "$USER" -p Linger   # Linger=yes
+  ```
+  `rex server install` turns linger on too, if you have run it.
+- **Token.** The token lives in `~/.telegram-bridge/bridge.env` (mode 600), one
+  `TELEGRAM_BRIDGE_BOT_TOKEN=<token>` line, which the unit loads with
+  `EnvironmentFile=` and the alert hook reads. `start` seeds the file from
+  `TELEGRAM_BRIDGE_BOT_TOKEN` only when it doesn't exist; after that the file wins,
+  so a token exported for another host's bot can't leak into this host's unit.
+- **One bot per host.** A bot has a single `getUpdates` reader, so a second bridge
+  instance needs its own bot token and its own forum group.
+- **Binaries.** `start` resolves `tmux` and `claude` from your shell's `PATH` and
+  bakes them into the unit (`TELEGRAM_BRIDGE_TMUX` / `TELEGRAM_BRIDGE_CLAUDE`
+  override), since the runtime defaults are Homebrew paths.
+- Logs go to the same `~/.local/state/telegram-bridge/router.log`
+  (`telegram-bridge log`); `journalctl --user -u telegram-bridge` shows unit
+  start/stop events.
 
 ## Claude Code wiring
 
@@ -341,6 +370,8 @@ into `~/.local/state/telegram-bridge/state.json` on first contact with the bot.
 telegram-bridge start|stop|restart|status|log
 ```
 
+The same commands drive launchd on macOS and `systemctl --user` on Linux.
+
 ## Security notes
 
 - **Owner-locked**: only the bootstrapped Telegram user is accepted; others are
@@ -355,6 +386,8 @@ telegram-bridge start|stop|restart|status|log
   readable. A stronger option — keeping the token out of the plist entirely (e.g.
   sourcing it from the Keychain or a separate 600 env file the daemon reads at
   startup) — is a future improvement; `chmod 600` is the accepted minimum for now.
+  On Linux the token stays out of the unit: it lives in
+  `~/.telegram-bridge/bridge.env` (mode 600), loaded with `EnvironmentFile=`.
 - Bridge sessions are **gated by default** (`spawned_mode: "risk-tiered"`): every
   dangerous tool call (Write/Edit, risky Bash, non-allowlisted MCP) is routed to
   your phone for tap-to-approve before it runs — the same model for `/new` spawns and
@@ -367,9 +400,9 @@ telegram-bridge start|stop|restart|status|log
 - **Installer lightly tested.** The runtime is proven and in daily use; the
   packaged `install.sh` and wiring steps are newly extracted and not yet run from a
   clean clone by a third party. See the status banner up top.
-- **macOS only (for now).** The daemon is a launchd service and the installer
-  renders a launchd plist. The Python runtime is portable; a Linux
-  (systemd) service layer is a TODO.
+- **Linux is newer.** The `systemd --user` layer is tested against stubbed
+  `systemctl` only; the first real run is on a Linux host. `/new` spawns on Linux
+  still assume a zsh login shell and Homebrew paths when they capture `PATH`.
 - **Rex: partial parity.** `/attach` lists only tmux panes, and the window reaper
   is tmux-only. Bind a running Rex session with `/telegram` inside it instead.
 - **Claude Code specific.** Sessions are driven by keystrokes into a Claude Code

@@ -72,7 +72,9 @@ first-time setup and templating; for an incremental change:
   script by absolute path; `importlib.exec_module` doesn't add that directory.
 - **The router** (`telegram-router.py`) is a launchd daemon (`com.telegram.bridge`,
   `KeepAlive`). After copying it, restart it:
-  `launchctl kickstart -k gui/$(id -u)/com.telegram.bridge`. A clean start logs
+  `launchctl kickstart -k gui/$(id -u)/com.telegram.bridge`. On Linux it is a
+  `systemd --user` unit (`telegram-bridge.service`, `Restart=always`); restart it
+  with `systemctl --user restart telegram-bridge`. A clean start logs
   `telegram-router up` and `registered N bot commands` in
   `~/.local/state/telegram-bridge/router.log`.
 - **`skill/telegram-bridge/SKILL.md`** needs no deploy when the installed skill is a
