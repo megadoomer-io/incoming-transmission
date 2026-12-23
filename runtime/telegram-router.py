@@ -63,6 +63,12 @@ TOPICS_LEDGER = STATE_DIR / "topics.json"
 # read on demand when a reaction arrives. Bounded by MSG_INDEX_MAX_LINES.
 MSG_INDEX = STATE_DIR / "msg-index.jsonl"
 MSG_INDEX_MAX_LINES = 5000
+# Alerts the telegram-alert hook couldn't send (Telegram down, no token on the
+# host). The context loop drains it on every sweep, the first one at startup.
+ALERT_SPOOL = STATE_DIR / "alert-spool.jsonl"
+ALERT_FRESH_SECONDS = 15 * 60
+# Spooled alerts older than this are dropped unsent.
+ALERT_MAX_AGE_SECONDS = 24 * 3600
 INBOX_ROOT = Path("/tmp/claude-telegram/sessions")
 BRIDGE_DIR = Path.home() / ".telegram-bridge"
 SPAWN_SCRIPT = BRIDGE_DIR / "telegram-spawn.sh"
@@ -465,6 +471,120 @@ def send_message(chat_id, text, thread_id=None, reply_to=None):
         tk = "general" if thread_id in (None, "general") else str(thread_id)
         record_msg_thread(mid, tk)
     return last
+
+
+def _plan_spool_replay(entries, now, fresh_seconds=ALERT_FRESH_SECONDS):
+    """Pure: turn spooled alerts into messages. Each entry is
+    {"ts", "thread_id", "text"}. Alerts newer than fresh_seconds are replayed as
+    written; older ones collapse into one note per topic, since a "blocked on you"
+    replayed hours later has usually been resolved. Returns
+    [(thread_id, text, [source entries])], stale notes first, in time order."""
+    stale, fresh = {}, []
+    for e in sorted(entries, key=lambda x: x.get("ts", 0)):
+        try:
+            tid, ts = int(e["thread_id"]), int(e.get("ts", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if now - ts > fresh_seconds:
+            stale.setdefault(tid, []).append(e)
+        else:
+            fresh.append((tid, str(e.get("text") or ""), [e]))
+
+    def hhmm(ts):
+        return time.strftime("%H:%M", time.localtime(int(ts)))
+
+    plan = []
+    for tid, group in stale.items():
+        first, last = group[0].get("ts", 0), group[-1].get("ts", 0)
+        if len(group) == 1:
+            text = "Missed alert from {}: {}".format(hhmm(first), group[0].get("text", ""))
+        else:
+            text = "{} alerts missed between {} and {} (Telegram was unreachable); " \
+                   "latest: {}".format(len(group), hhmm(first), hhmm(last),
+                                       group[-1].get("text", ""))
+        plan.append((tid, text, group))
+    return plan + fresh
+
+
+def _send_alert(chat_id, text, thread_id):
+    """Send one spooled alert: "ok", "retry" (network, 429, 5xx) or "drop" (any
+    other 4xx, such as a deleted topic, which no retry will fix)."""
+    params = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": "true",
+              "message_thread_id": thread_id}
+    try:
+        api_call("sendMessage", params)
+        return "ok"
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code < 500 and e.code != 429:
+            log("alert spool: dropping alert for topic {} (HTTP {})".format(thread_id, e.code))
+            return "drop"
+        return "retry"
+    except (urllib.error.URLError, OSError, ValueError):
+        return "retry"
+
+
+def drain_alert_spool(chat_id, now=None):
+    """Send whatever telegram-alert spooled. The spool is renamed to a claim file
+    and each claim is read under an exclusive flock held until it's unlinked. The
+    hook writes under the same lock and only after checking that its file is still
+    the spool, so a line is either in a claim we read or in the new spool. Claims
+    left by a crash are picked up on the next drain. Alerts that fail with a
+    retryable error go back on the spool."""
+    import fcntl
+    if chat_id is None:
+        return
+    now = time.time() if now is None else now
+    claim = STATE_DIR / "alert-spool.claim.{}.{}".format(os.getpid(), int(now * 1000))
+    try:
+        os.rename(str(ALERT_SPOOL), str(claim))
+    except OSError:
+        pass                                   # no spool right now
+    held, entries = [], []
+    try:
+        for c in sorted(STATE_DIR.glob("alert-spool.claim.*")):
+            try:
+                fh = open(str(c), "r+")
+            except OSError:
+                continue
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            held.append((c, fh))
+            for line in fh.read().splitlines():
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    continue
+        if not held:
+            return
+        live = [e for e in entries
+                if isinstance(e, dict) and now - int(e.get("ts", 0) or 0) <= ALERT_MAX_AGE_SECONDS]
+        requeue, sent = [], 0
+        for tid, text, sources in _plan_spool_replay(live, now):
+            result = _send_alert(chat_id, text, tid)
+            if result == "retry":
+                requeue.extend(sources)
+            elif result == "ok":
+                sent += len(sources)
+        if requeue:
+            try:
+                fd = os.open(str(ALERT_SPOOL), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    for e in requeue:
+                        os.write(fd, (json.dumps(e, ensure_ascii=False) + "\n").encode())
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                log("ERROR requeue alert spool: {}".format(e))
+                return                         # keep the claims for the next drain
+        for c, _ in held:
+            try:
+                c.unlink()
+            except OSError:
+                pass
+        log("alert spool: sent {}, requeued {}, dropped {}".format(
+            sent, len(requeue), len(entries) - sent - len(requeue)))
+    finally:
+        for _, fh in held:
+            fh.close()
 
 
 def react_eyes(chat_id, message_id):
@@ -1582,6 +1702,10 @@ def context_loop():
         mcp_hang_dwell = max(60, int(cfg.get("mcp_hang_dwell_seconds", 300) or 300))
         # chat_id (for owner wedge alerts) read once per sweep — cheap small file.
         sweep_chat_id = load_state().get("chat_id")
+        try:
+            drain_alert_spool(sweep_chat_id)
+        except Exception as e:
+            log("alert spool: drain error (ignored): {}".format(e))
         # Backstop the pane-keyed binding once per sweep: unset @telegram_thread_id
         # on any DEAD-renamed pane whose in-session clear was missed, so a reused
         # pane can't mis-resolve to a retired topic. Pane-level, not per-topic.
