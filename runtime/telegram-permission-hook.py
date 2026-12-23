@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["truststore>=0.10"]
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -72,7 +76,7 @@
 # `claude --settings`, because that flag REPLACES the user's settings and drops the
 # PreToolUse hooks (disabling this very gate). So enforcement is hook-side.
 #
-# Stdlib only; resolves on /usr/bin/python3 via PATH.
+# Stdlib only, plus truststore (via bridge_tls) for HTTPS. Runs under uv.
 
 import fnmatch
 import json
@@ -509,6 +513,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        import bridge_tls
+        bridge_tls.use_os_trust_store()
         main()
     except SystemExit:
         raise

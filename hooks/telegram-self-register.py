@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 """SessionStart hook: register this session's transcript for the Telegram bridge.
 
 The bridge's context-% / auto-compaction feature needs a live session to find its

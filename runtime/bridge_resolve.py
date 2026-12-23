@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -44,7 +48,7 @@
 # case (every non-bridge tool call in every session), so the no-match path does at
 # most one tmux subprocess, or in a Rex block a scan of the small registry dir.
 #
-# Stdlib only; resolves on /usr/bin/python3 via PATH.
+# Stdlib only; imported by the uv-run entry points beside it.
 
 import json
 import os

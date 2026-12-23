@@ -26,6 +26,10 @@ else
     UV_FALLBACK=/opt/homebrew/bin/uv
 fi
 UV_BIN="${INCOMING_TRANSMISSION_UV:-$(command -v uv || echo "$UV_FALLBACK")}"
+if [ ! -x "$UV_BIN" ]; then
+    echo "WARNING: uv not found at $UV_BIN. The router, hooks and helpers all run" >&2
+    echo "         through uv; install it (https://docs.astral.sh/uv/) before starting." >&2
+fi
 
 echo "incoming-transmission installer"
 echo "  repo:   $REPO_DIR"

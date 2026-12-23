@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["truststore>=0.10"]
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -38,7 +42,7 @@
 # Any non-spawned session, any other tool, or any error abstains INSTANTLY
 # (no output, exit 0) so normal sessions are completely unaffected.
 #
-# Stdlib only; resolves on /usr/bin/python3 via PATH.
+# Stdlib only, plus truststore (via bridge_tls) for HTTPS. Runs under uv.
 
 import json
 import os
@@ -298,6 +302,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        import bridge_tls
+        bridge_tls.use_os_trust_store()
         main()
     except SystemExit:
         raise

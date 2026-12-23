@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["truststore>=0.10"]
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -37,7 +41,8 @@
 # on any failure the alert goes to a spool file the router drains, so a Telegram
 # outage never stalls a turn.
 #
-# Stdlib only; never fails the hook (always exits 0).
+# Stdlib only, plus truststore (via bridge_tls) for HTTPS. Never fails the hook
+# (always exits 0).
 
 import fcntl
 import json
@@ -391,6 +396,8 @@ def main(stdin=sys.stdin, env=None, now=None):
 
 if __name__ == "__main__":
     try:
+        import bridge_tls
+        bridge_tls.use_os_trust_store()
         main()
     except Exception:
         pass
