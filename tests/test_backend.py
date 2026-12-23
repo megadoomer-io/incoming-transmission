@@ -50,10 +50,31 @@ def test_send_key_maps_neutral_names():
 
 
 def test_capture_and_describe():
-    b, rec = _tmux({"capture-pane": "screen\n", "display-message": " 42\n"})
+    def run(*args):
+        return {"capture-pane": "screen\n",
+                "#{pane_current_path}": "/src/proj\n",
+                "#{pane_pid}": " 42\n"}.get(args[0] if args[0] == "capture-pane" else args[-1], "")
+    b = bridge_backend.TmuxBackend(run=run)
     assert b.capture("%3") == "screen\n"
-    assert b.describe("%3") == ("42", "42")
-    assert rec.calls[0] == ("capture-pane", "-p", "-t", "%3")
+    assert b.describe("%3") == ("/src/proj", "42")
+    assert b.describe_pid("%3") == "42"
+
+
+def test_own_server_runs_bare_binary_and_checks_exit(monkeypatch):
+    calls = []
+
+    class P:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout = rc, out
+
+    replies = [P(0, "2103\n"), P(1, "stale\n")]
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(bridge_backend.subprocess, "run",
+                        lambda argv, **kw: calls.append(argv) or replies.pop(0))
+    b = bridge_backend.TmuxBackend(tmux_bin="tmux", socket="other", own_server=True)
+    assert b.get_binding("%3") == "2103"
+    assert b.get_binding("%3") == ""              # non-zero exit -> unbound
+    assert calls[0][:2] == ["tmux", "display-message"]   # no -L other
 
 
 def test_binding_roundtrip_argv():

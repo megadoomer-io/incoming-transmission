@@ -38,7 +38,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-import bridge_backend  # the terminal sessions live in (tmux today)
+import bridge_backend  # the terminals sessions live in (SessionBackend)
 import bridge_bind  # shared programmatic bind (create topic + stamp pane + register)
 
 TOKEN = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN", "")
@@ -823,13 +823,13 @@ HELP = (
 # bounds the fallback latency). Pane matching is STRICT — a pane is only nudged when its
 # live `claude` pid equals the topic's registry claude_pid — so keystrokes can
 # never land in the wrong pane (an interactive session, another topic).
-TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX", "/opt/homebrew/bin/tmux")
-TMUX_SESSION = os.environ.get("TELEGRAM_BRIDGE_TMUX_SESSION", "claude")
+TMUX_BIN = bridge_backend.TMUX_BIN
+TMUX_SESSION = bridge_backend.TMUX_SESSION
 
 
 def _tmux(*args):
     try:
-        return subprocess.run([*bridge_backend.tmux_argv(TMUX_BIN), *args],
+        return subprocess.run([*bridge_backend.tmux_argv(TMUX_BIN, bridge_backend.TMUX_SOCKET), *args],
                               capture_output=True, text=True, timeout=10).stdout
     except Exception:
         return ""
@@ -845,7 +845,8 @@ def _pane_for_claude_pid(target_pid):
 # seams the tests patch.
 TMUX = bridge_backend.TmuxBackend(run=lambda *a, **k: _tmux(*a),
                                   pane_for_pid=lambda pid: _pane_for_claude_pid(pid),
-                                  session=TMUX_SESSION, tmux_bin=TMUX_BIN)
+                                  session=TMUX_SESSION, tmux_bin=TMUX_BIN,
+                                  socket=bridge_backend.TMUX_SOCKET)
 BACKENDS = {TMUX.name: TMUX}
 
 

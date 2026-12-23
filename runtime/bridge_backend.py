@@ -12,8 +12,9 @@
 # bind and resolve code doesn't care whether the session is a tmux pane or something
 # else. TmuxBackend is the tmux implementation.
 #
-# A registry entry names its backend in "backend" (missing means tmux, the format
-# that predates the field) and carries that backend's handle: pane_id for tmux.
+# A registry entry names its backend in "backend" and carries that backend's
+# handle: pane_id for tmux. An entry without "backend" is tmux unless it has a
+# rex_block (see backend_name).
 #
 # Stdlib only; resolves on /usr/bin/python3 via PATH.
 
@@ -70,8 +71,8 @@ def parse_pane_bindings(list_panes_output):
 
 
 def backend_name(reg):
-    """The backend a registry entry belongs to. Entries written before the field
-    existed are tmux, except a Rex block binding (rex_block, no pane)."""
+    """The backend a registry entry belongs to: its "backend" field, else "rex" for
+    a Rex block binding (rex_block), else "tmux"."""
     name = (reg or {}).get("backend")
     if name:
         return name
@@ -108,8 +109,8 @@ class SessionBackend:
         raise NotImplementedError
 
     def describe_pid(self, handle):
-        """Just the pid half of describe(): one tmux call instead of two."""
-        return (self.run("display-message", "-p", "-t", handle, "#{pane_pid}") or "").strip()
+        """Just the pid half of describe()."""
+        return self.describe(handle)[1]
 
     def get_binding(self, handle):
         """The thread id bound to this session in the terminal itself, or ""."""
@@ -150,32 +151,41 @@ class TmuxBackend(SessionBackend):
     _KEYS = {KEY_ESCAPE: "Escape", KEY_ENTER: "Enter"}
 
     def __init__(self, run=None, pane_for_pid=None, session=TMUX_SESSION,
-                 tmux_bin=TMUX_BIN, socket=TMUX_SOCKET):
+                 tmux_bin=TMUX_BIN, socket=TMUX_SOCKET, own_server=False):
+        """own_server=True always runs the bare binary, so the call reaches the
+        server named by the caller's inherited $TMUX (hooks inside a pane), never
+        the configured socket."""
         self.session = session
         self.tmux_bin = tmux_bin
         self.socket = socket
+        self.own_server = own_server
         self._run = run
         self._pane_for_pid = pane_for_pid
+
+    def _argv(self, args):
+        prefix = [self.tmux_bin] if self.own_server else tmux_argv(self.tmux_bin, self.socket)
+        return [*prefix, *args]
+
+    def _proc(self, args, timeout):
+        try:
+            return subprocess.run(self._argv(args), capture_output=True, text=True,
+                                  timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     def run(self, *args, timeout=10):
         """stdout of `tmux <args>`, or None when tmux couldn't be run at all."""
         if self._run is not None:
             return self._run(*args)
-        try:
-            return subprocess.run([*tmux_argv(self.tmux_bin, self.socket), *args],
-                                  capture_output=True, text=True,
-                                  timeout=timeout).stdout
-        except (OSError, subprocess.SubprocessError):
-            return None
+        proc = self._proc(args, timeout)
+        return None if proc is None else proc.stdout
 
     def _call(self, *args, timeout=10):
         """Run `tmux <args>` for its effect; False only when tmux couldn't run."""
         if self._run is not None:
-            self._run(*args)
-            return True
+            return self._run(*args) is not None
         try:
-            subprocess.run([*tmux_argv(self.tmux_bin, self.socket), *args],
-                           capture_output=True, timeout=timeout)
+            subprocess.run(self._argv(args), capture_output=True, timeout=timeout)
         except (OSError, subprocess.SubprocessError):
             return False
         return True
@@ -241,9 +251,13 @@ class TmuxBackend(SessionBackend):
     def get_binding(self, handle):
         if not handle:
             return ""
-        out = self.run("display-message", "-p", "-t", handle,
-                       "#{%s}" % PANE_OPTION, timeout=5)
-        return (out or "").strip()
+        args = ("display-message", "-p", "-t", handle, "#{%s}" % PANE_OPTION)
+        if self._run is not None:
+            return (self._run(*args) or "").strip()
+        proc = self._proc(args, timeout=5)
+        if proc is None or proc.returncode != 0:
+            return ""
+        return (proc.stdout or "").strip()
 
     def set_binding(self, handle, thread_id):
         if not handle:

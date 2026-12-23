@@ -67,7 +67,7 @@ def read_pane_option(pane, tmux_bin=TMUX_BIN):
     $TMUX_PANE, so the matching server is the one this process lives in). Any error
     (tmux missing, pane gone, option unset, wrong server) collapses to "" so the
     caller treats it as "not bound here" and abstains."""
-    return bridge_backend.TmuxBackend(tmux_bin=tmux_bin).get_binding(pane)
+    return bridge_backend.TmuxBackend(tmux_bin=tmux_bin, own_server=True).get_binding(pane)
 
 
 def _pid_alive(pid):
