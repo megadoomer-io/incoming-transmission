@@ -9,18 +9,23 @@
 # telegram-alert: Claude Code Notification + Stop hook that posts "blocked on you"
 # and "done" alerts to the session's Telegram topic. Works for any bridged session
 # (tmux pane, Rex block, spawned or keyboard-bound); a session with no topic
-# abstains. Register it for Notification (matcher idle_prompt|elicitation_dialog)
-# and Stop; see README "Claude Code wiring".
+# abstains. Register it for Notification (matcher elicitation_dialog) and Stop;
+# see README "Claude Code wiring".
 #
-# Which moments alert:
-#   - Notification elicitation_dialog, and idle_prompt when the turn didn't reply
-#     in the topic: "blocked on you". Permission prompts and AskUserQuestion are
-#     already forwarded by the PreToolUse hooks.
-#   - Stop: "done", only when the turn sent nothing to the topic (a Telegram-driven
-#     turn already replied there).
-# Each kind goes out at most once per DEBOUNCE_SECONDS per session. Reading the
-# turn from the transcript is best effort: Stop can fire before the final
-# assistant message is flushed, so the excerpt may be the one before it.
+# One alert per event:
+#   - Stop owns the end of a turn: "done", only when the turn sent nothing to the
+#     topic (a Telegram-driven turn already replied there).
+#   - idle_prompt never alerts. It fires about 60s after the same turn end, so it
+#     would repeat the Stop alert.
+#   - elicitation_dialog alerts "blocked on you": a dialog waiting mid-turn, which
+#     no Stop covers. Permission prompts and AskUserQuestion are already forwarded
+#     by the PreToolUse hooks.
+# Each kind goes out at most once per DEBOUNCE_SECONDS per session. Alerts name the
+# session (its cwd's basename) and never carry message or transcript content.
+#
+# A `claude -p` started by a bridged session inherits its TMUX_PANE and
+# TELEGRAM_BRIDGE_THREAD_ID, so it resolves to the parent's topic. The hook
+# abstains when its nearest claude ancestor has a claude ancestor of its own.
 #
 # Delivery: the bot token comes from this host's bridge config (the router's
 # launchd plist, or an env file), never the session env, so every session on the
@@ -41,7 +46,11 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bridge_resolve  # noqa: E402  (sibling module, found via the line above)
+try:
+    import bridge_bind  # noqa: E402  (sibling modules, found via the line above)
+    import bridge_resolve  # noqa: E402
+except Exception:  # a broken install must not fail the hook
+    bridge_bind = bridge_resolve = None
 
 STATE_DIR = os.environ.get(
     "TELEGRAM_BRIDGE_STATE_DIR",
@@ -55,7 +64,9 @@ TOKEN_KEY = "TELEGRAM_BRIDGE_BOT_TOKEN"
 
 SEND_TIMEOUT_SECONDS = 3
 DEBOUNCE_SECONDS = 600
-BLOCKED_TYPES = ("idle_prompt", "elicitation_dialog")
+# Spool appends give up after this long, well inside the 10s hook timeout; the
+# router holds a claim's lock for a whole drain.
+SPOOL_LOCK_SECONDS = 2
 # One O_APPEND write of at most PIPE_BUF bytes lands whole, even with concurrent
 # writers; keep each spool line under it.
 SPOOL_LINE_MAX = 512
@@ -148,23 +159,16 @@ def _sends_to_topic(block):
     return False
 
 
-def last_turn(entries):
-    """(sent_to_topic, last_assistant_text) for the turn after the last prompt."""
+def turn_sent_to_topic(entries):
+    """True when the turn after the last prompt sent anything to the topic."""
     start = 0
     for i in range(len(entries) - 1, -1, -1):
         if _is_prompt(entries[i]):
             start = i + 1
             break
-    sent, text = False, ""
-    for e in entries[start:]:
-        if e.get("type") != "assistant":
-            continue
-        for b in (e.get("message") or {}).get("content") or []:
-            if _sends_to_topic(b):
-                sent = True
-            elif isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
-                text = b["text"]
-    return sent, text
+    return any(_sends_to_topic(b)
+               for e in entries[start:] if e.get("type") == "assistant"
+               for b in (e.get("message") or {}).get("content") or [])
 
 
 def _debounced(session_id, kind, now, debounce_dir=None):
@@ -188,9 +192,9 @@ def _debounced(session_id, kind, now, debounce_dir=None):
     return False
 
 
-def _excerpt(text, limit):
-    text = " ".join((text or "").split())
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+def _session_label(payload):
+    cwd = str(payload.get("cwd") or "").rstrip("/")
+    return os.path.basename(cwd) or "session"
 
 
 def build_alert(payload, now=None):
@@ -199,32 +203,35 @@ def build_alert(payload, now=None):
     now = time.time() if now is None else now
     event = payload.get("hook_event_name") or ""
     session = str(payload.get("session_id") or "")
+    label = _session_label(payload)
     if event == "Notification":
-        kind = payload.get("notification_type") or ""
-        if kind not in BLOCKED_TYPES:
+        if payload.get("notification_type") != "elicitation_dialog":
             return None
-        if kind == "idle_prompt":
-            # Idle after a turn that answered in the topic: the owner already has
-            # the reply, so this is their move, not a block.
-            sent, _ = last_turn(_transcript_tail(payload.get("transcript_path") or ""))
-            if sent:
-                return None
-        if _debounced(session, kind, now):
+        if _debounced(session, "elicitation_dialog", now):
             return None
-        msg = _excerpt(payload.get("message") or "", 200)
-        if kind == "elicitation_dialog":
-            return "❓ Needs your input: " + (msg or "a dialog is open")
-        return "⏳ Waiting on you" + (": " + msg if msg else "")
+        return "❓ Needs your input in " + label
     if event == "Stop":
         if payload.get("stop_hook_active"):
             return None
-        sent, text = last_turn(_transcript_tail(payload.get("transcript_path") or ""))
-        if sent:
+        if turn_sent_to_topic(_transcript_tail(payload.get("transcript_path") or "")):
             return None
         if _debounced(session, "done", now):
             return None
-        return "✅ Done" + (": " + _excerpt(text, 200) if text else "")
+        return "✅ Done in " + label
     return None
+
+
+def is_nested_claude(start_pid=None, table=None):
+    """True when the nearest claude above this hook was itself started under a
+    claude (a `claude -p` run from a session's Bash tool). False when no claude
+    ancestor is found, so an unrecognised process tree still alerts."""
+    start_pid = os.getppid() if start_pid is None else start_pid
+    table = bridge_bind._process_table() if table is None else table
+    owner = bridge_bind.find_claude_ancestor(start_pid, table)
+    if owner is None:
+        return False
+    parent = (table.get(owner) or (0, ""))[0]
+    return parent > 1 and bridge_bind.find_claude_ancestor(parent, table) is not None
 
 
 def send(token, chat_id, thread_id, text, timeout=SEND_TIMEOUT_SECONDS):
@@ -251,33 +258,45 @@ def spool_line(thread_id, text, now):
     return line
 
 
-def append_spool(line, spool=None):
+def append_spool(line, spool=None, wait=SPOOL_LOCK_SECONDS):
     """Append under an exclusive flock, and only once the open file is still the
     spool: the router renames the spool to a claim and holds that claim's lock
-    until it's sent and unlinked, so a line never lands in a claim already read."""
+    until it's sent and unlinked, so a line never lands in a claim already read.
+    The lock is taken without blocking; a file that was renamed away is reopened
+    at once, a lock held by another writer is retried until `wait` runs out."""
     spool = SPOOL if spool is None else spool
     try:
         os.makedirs(os.path.dirname(spool), exist_ok=True)
     except OSError:
         return
-    for _ in range(5):
+    deadline = time.monotonic() + wait
+    while True:
         try:
             fd = os.open(spool, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         except OSError:
             return
+        renamed = False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                current = os.stat(spool).st_ino
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                locked = False
+            try:
+                renamed = os.stat(spool).st_ino != os.fstat(fd).st_ino
             except OSError:
-                current = None
-            if current == os.fstat(fd).st_ino:
+                renamed = True
+            if locked and not renamed:
                 os.write(fd, line.encode())
                 return
         except OSError:
             return
         finally:
             os.close(fd)
+        if time.monotonic() >= deadline:
+            return
+        if not renamed:
+            time.sleep(0.02)
 
 
 def main(stdin=sys.stdin, env=None, now=None):
@@ -288,10 +307,14 @@ def main(stdin=sys.stdin, env=None, now=None):
         return
     if not isinstance(payload, dict):
         return
+    if bridge_resolve is None or bridge_bind is None:
+        return
     try:
         thread_id = int(bridge_resolve.resolve(env=env) or "")
     except ValueError:
         return                                 # unbound, or not a forum topic id
+    if is_nested_claude():
+        return
     text = build_alert(payload, now)
     if not text:
         return

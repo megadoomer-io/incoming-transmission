@@ -65,14 +65,27 @@ def _text(t):
 
 # --- which moments alert (D15) ----------------------------------------------
 
-def test_notification_idle_and_elicitation_alert(alert):
-    out = alert.build_alert({"hook_event_name": "Notification",
-                             "notification_type": "idle_prompt",
-                             "message": "Claude is waiting for your input"})
-    assert out.startswith("⏳") and "waiting" in out
-    out = alert.build_alert({"hook_event_name": "Notification",
-                             "notification_type": "elicitation_dialog", "message": "Pick"})
-    assert out.startswith("❓")
+def test_elicitation_alerts_without_content(alert):
+    out = alert.build_alert({"hook_event_name": "Notification", "cwd": "/src/repo",
+                             "notification_type": "elicitation_dialog",
+                             "message": "Pick a secret option"})
+    assert out == "❓ Needs your input in repo"
+
+
+def test_idle_prompt_never_alerts(alert, tmp_path):
+    # It follows the Stop of the same turn by about 60s; Stop already alerted.
+    assert alert.build_alert({"hook_event_name": "Notification", "session_id": "s",
+                              "notification_type": "idle_prompt",
+                              "message": "Claude is waiting for your input",
+                              "transcript_path": _transcript(tmp_path, [])}) is None
+
+
+def test_one_alert_per_turn_end(alert, tmp_path):
+    tp = _transcript(tmp_path, [_user("go"), _assistant(_text("done"))])
+    base = {"session_id": "s", "transcript_path": tp, "cwd": "/w/proj"}
+    assert alert.build_alert(dict(base, hook_event_name="Stop"), now=1000) == "✅ Done in proj"
+    assert alert.build_alert(dict(base, hook_event_name="Notification",
+                                  notification_type="idle_prompt"), now=1060) is None
 
 
 def test_notification_permission_prompt_does_not_alert(alert):
@@ -87,8 +100,9 @@ def test_stop_alerts_when_turn_sent_nothing(alert, tmp_path):
                                 _assistant(_bash("make test")), _tool_result(),
                                 _assistant(_text("All 12 tests pass."))])
     out = alert.build_alert({"hook_event_name": "Stop", "session_id": "s1",
+                             "cwd": "/Users/me/src/incoming-transmission/",
                              "transcript_path": tp}, now=1000)
-    assert out == "✅ Done: All 12 tests pass."
+    assert out == "✅ Done in incoming-transmission"   # no message content
 
 
 def test_stop_silent_when_turn_replied_in_topic(alert, tmp_path):
@@ -156,8 +170,10 @@ def test_token_ignores_session_env(alert, tmp_path, monkeypatch):
 
 # --- send or spool (D6) ---------------------------------------------------------
 
-def _run_main(alert, monkeypatch, payload, thread="2200", token="tok", sent=True):
+def _run_main(alert, monkeypatch, payload, thread="2200", token="tok", sent=True,
+              nested=False):
     monkeypatch.setattr(alert.bridge_resolve, "resolve", lambda env=None: thread)
+    monkeypatch.setattr(alert, "is_nested_claude", lambda: nested)
     monkeypatch.setattr(alert, "read_host_token", lambda: token)
     monkeypatch.setattr(alert, "read_chat_id", lambda: -100)
     calls = []
@@ -167,20 +183,20 @@ def _run_main(alert, monkeypatch, payload, thread="2200", token="tok", sent=True
     return calls
 
 
-IDLE = {"hook_event_name": "Notification", "notification_type": "idle_prompt",
-        "message": "waiting"}
+IDLE = {"hook_event_name": "Notification", "notification_type": "elicitation_dialog",
+        "message": "waiting", "cwd": "/w/proj"}
 
 
 def test_main_sends_with_host_token(alert, monkeypatch):
     calls = _run_main(alert, monkeypatch, IDLE)
-    assert calls == [("tok", -100, 2200, "⏳ Waiting on you: waiting")]
+    assert calls == [("tok", -100, 2200, "❓ Needs your input in proj")]
     assert not os.path.exists(alert.SPOOL)
 
 
 def test_main_spools_on_send_failure(alert, monkeypatch):
     _run_main(alert, monkeypatch, IDLE, sent=False)
     rec = json.loads(Path(alert.SPOOL).read_text())
-    assert rec == {"ts": 5000, "thread_id": 2200, "text": "⏳ Waiting on you: waiting"}
+    assert rec == {"ts": 5000, "thread_id": 2200, "text": "❓ Needs your input in proj"}
 
 
 def test_main_spools_without_token(alert, monkeypatch):
@@ -299,21 +315,14 @@ def test_notification_without_type_does_not_alert(alert):
                               "message": "Claude needs your permission to use Bash"}) is None
 
 
-def test_idle_after_topic_reply_does_not_alert(alert, tmp_path):
-    tp = _transcript(tmp_path, [_user("TELEGRAM WAKE 2200"),
-                                _assistant(_bash("~/.telegram-bridge/telegram-send.sh -100 2200 'ok'"))])
-    assert alert.build_alert({"hook_event_name": "Notification", "session_id": "s",
-                              "notification_type": "idle_prompt",
-                              "transcript_path": tp}) is None
-
-
-def test_idle_alert_debounced(alert, tmp_path):
-    p = dict(IDLE, session_id="s9", transcript_path=_transcript(tmp_path, []))
+def test_elicitation_alert_debounced(alert, tmp_path):
+    p = dict(IDLE, session_id="s9")
     assert alert.build_alert(p, now=50_000) is not None
     assert alert.build_alert(p, now=50_030) is None
-    # A different kind keeps its own window.
-    assert alert.build_alert(dict(p, notification_type="elicitation_dialog"),
-                             now=50_030) is not None
+    # Stop keeps its own window.
+    stop = {"hook_event_name": "Stop", "session_id": "s9",
+            "transcript_path": _transcript(tmp_path, [_user("go")])}
+    assert alert.build_alert(stop, now=50_030) is not None
 
 
 def test_reading_the_send_script_is_not_a_reply(alert, tmp_path):
@@ -378,3 +387,76 @@ def test_send_alert_classifies_errors(router, monkeypatch):
     assert router._send_alert(-100, "t", 7) == "retry"
     monkeypatch.setattr(router, "api_call", lambda m, p: {"ok": True})
     assert router._send_alert(-100, "t", 7) == "ok"
+
+
+# --- nested claude guard ----------------------------------------------------------
+
+def test_main_abstains_in_nested_claude(alert, monkeypatch):
+    calls = _run_main(alert, monkeypatch, IDLE, nested=True)
+    assert calls == [] and not os.path.exists(alert.SPOOL)
+
+
+def _table(*rows):
+    # (pid, ppid, comm)
+    return {pid: (ppid, comm) for pid, ppid, comm in rows}
+
+
+def test_nested_claude_detection(alert):
+    top = _table((10, 1, "tmux"), (20, 10, "zsh"), (30, 20, "claude"), (40, 30, "python3"))
+    assert alert.is_nested_claude(40, top) is False
+    child = _table((10, 1, "tmux"), (20, 10, "zsh"), (30, 20, "claude"),
+                   (31, 30, "zsh"), (32, 31, "claude"), (40, 32, "python3"))
+    assert alert.is_nested_claude(40, child) is True
+    assert alert.is_nested_claude(40, _table((40, 1, "python3"))) is False
+
+
+def test_missing_sibling_modules_abstain(alert, monkeypatch):
+    monkeypatch.setattr(alert, "bridge_resolve", None)
+    alert.main(stdin=io.StringIO(json.dumps(IDLE)), now=1)
+    assert not os.path.exists(alert.SPOOL)
+
+
+# --- spool lock never blocks the hook ------------------------------------------
+
+def test_append_gives_up_when_lock_held(alert, tmp_path):
+    import fcntl
+    import time
+    spool = Path(alert.SPOOL)
+    spool.write_text("")
+    holder = open(str(spool), "a")
+    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+    try:
+        t0 = time.monotonic()
+        alert.append_spool("x\n", wait=0.2)
+        assert time.monotonic() - t0 < 2
+        assert spool.read_text() == ""
+    finally:
+        holder.close()
+
+
+def test_append_skips_locked_claim(alert, tmp_path, monkeypatch):
+    # The router renamed the spool and holds the claim's lock for its whole drain:
+    # the hook reopens a fresh spool instead of waiting on the claim.
+    import fcntl
+    spool = Path(alert.SPOOL)
+    spool.write_text("")
+    claim = tmp_path / "alert-spool.claim.1.1"
+    holder = []
+    real_open = alert.os.open
+
+    def open_then_claim(path, *a):
+        fd = real_open(path, *a)
+        if not holder:
+            os.rename(str(spool), str(claim))
+            fh = open(str(claim), "r+")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            holder.append(fh)
+        return fd
+
+    monkeypatch.setattr(alert.os, "open", open_then_claim)
+    try:
+        alert.append_spool("y\n", wait=0.5)
+    finally:
+        for fh in holder:
+            fh.close()
+    assert claim.read_text() == "" and spool.read_text() == "y\n"
