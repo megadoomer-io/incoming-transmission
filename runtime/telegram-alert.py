@@ -1,8 +1,15 @@
-#!/usr/bin/env -S uv run --script --quiet
+#!/bin/sh
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["truststore>=0.10"]
 # ///
+"true" '''\'
+# sh runs these lines; Python sees a string. Exit 0 whatever happens, so a uv
+# that can't start or resolve (exit 2 = "block" to a PreToolUse hook) never
+# stops the session. See README "Hook launcher".
+"${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@"
+exit 0
+'''
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you

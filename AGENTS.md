@@ -69,7 +69,8 @@ first-time setup and templating; for an incremental change:
   `run --script` keeps that). `bridge_tls.py` must sit beside every HTTPS entry
   point (router, hooks, AUQ MCP, `bridge_bind.py`), which import it from their
   `__main__` block; a missing one makes the alert hook go quiet and the permission
-  hook abstain.
+  hook abstain. The hook files start with a `#!/bin/sh` launcher that calls uv
+  and always exits 0 (README "Hook launcher"); keep it when editing their headers.
   `bridge_resolve.py`, `bridge_bind.py` and the router all `import bridge_backend`,
   and `telegram-alert.py` also imports `bridge_bind`, so copy `bridge_backend.py`
   with (or before) any of them. A missing one makes the hooks and the router fail

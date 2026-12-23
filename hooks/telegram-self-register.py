@@ -1,8 +1,15 @@
-#!/usr/bin/env -S uv run --script --quiet
+#!/bin/sh
 # /// script
 # requires-python = ">=3.10"
 # dependencies = []
 # ///
+"true" '''\'
+# sh runs these lines; Python sees a string. Exit 0 whatever happens, so a uv
+# that can't start or resolve (exit 2 = "block" to a PreToolUse hook) never
+# stops the session. See README "Hook launcher".
+"${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@"
+exit 0
+'''
 """SessionStart hook: register this session's transcript for the Telegram bridge.
 
 The bridge's context-% / auto-compaction feature needs a live session to find its

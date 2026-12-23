@@ -192,7 +192,8 @@ On Linux, `telegram-bridge start` renders a `systemd --user` unit into
 ### TLS and the OS trust store
 
 Each Python entry point is a [PEP 723](https://peps.python.org/pep-0723/) script
-(`#!/usr/bin/env -S uv run --script`) and calls `truststore.inject_into_ssl()` before
+run by `uv run --script` (directly from the shebang, or through the hook launcher
+below) and calls `truststore.inject_into_ssl()` before
 any HTTPS request (`runtime/bridge_tls.py`); the shell helpers run their Python
 through `uv run --with truststore`. Without that, whichever Python comes first on
 `PATH` decides which CAs are trusted: python.org and uv-managed builds don't read the
@@ -209,10 +210,21 @@ uv that doesn't run with a minimal `PATH`. Re-run `telegram-bridge restart` afte
 moving or upgrading uv.
 
 Each script's dependencies live in uv's cache. `install.sh` builds those
-environments up front, because a hook that has to resolve packages and can't
-(no network, or a cache cleared with `uv cache clean`) makes uv exit 2, which
-Claude Code treats as a block from a PreToolUse hook. Re-run `install.sh` after
-clearing uv's cache. A warm run adds about 0.1s of startup per hook call.
+environments up front so hooks don't resolve packages on first use; re-run it
+after clearing uv's cache. A warm run adds about 0.1s of startup per hook call.
+
+### Hook launcher
+
+The Claude Code hooks (`telegram-permission-hook.py`, `telegram-alert.py`,
+`telegram-self-register.py`, `telegram-askuserquestion-hook.py`) start with
+`#!/bin/sh`. Their first lines are a shell launcher that Python reads as a string
+literal: sh runs `uv run --script` on the same file and exits 0 whatever happens.
+uv exits 2 when it can't resolve a script's packages (no network, a cleared cache),
+and Claude Code reads exit 2 from a PreToolUse hook as "block" and from a Stop hook
+as "keep going". Through the launcher the hook makes no decision instead, so Claude
+falls back to its normal permission prompt. The launcher also covers uv missing from
+`PATH`. Register the hook files by path as before; nothing changes in
+`settings.json`.
 
 ## Claude Code wiring
 

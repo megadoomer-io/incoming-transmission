@@ -12,6 +12,7 @@
 
 import os
 import re
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -22,6 +23,12 @@ import bridge_tls
 
 ROOT = Path(__file__).resolve().parent.parent
 UV_SHEBANG = "#!/usr/bin/env -S uv run --script --quiet\n"
+# Claude Code hooks start under sh so a uv failure exits 0 instead of blocking.
+HOOKS = {"telegram-permission-hook.py", "telegram-askuserquestion-hook.py",
+         "telegram-alert.py", "telegram-self-register.py"}
+HOOK_LAUNCHER = (
+    '"true" \'\'\'\\\'\n'
+    '# sh runs these lines; Python sees a string.')
 ENTRY_POINTS = sorted(
     p for p in [*(ROOT / "runtime").glob("*.py"), *(ROOT / "hooks").glob("*.py")]
     if 'if __name__ == "__main__":' in p.read_text())
@@ -36,7 +43,12 @@ def _metadata(text):
 @pytest.mark.parametrize("path", ENTRY_POINTS, ids=lambda p: p.name)
 def test_entry_point_runs_through_uv(path):
     text = path.read_text()
-    assert text.startswith(UV_SHEBANG)
+    if path.name in HOOKS:
+        assert text.startswith("#!/bin/sh\n# /// script\n")
+        assert HOOK_LAUNCHER in text
+        assert '"${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@"\nexit 0\n' in text
+    else:
+        assert text.startswith(UV_SHEBANG)
     assert os.access(path, os.X_OK), "run by path; needs the exec bit"
     # truststore needs 3.10+.
     assert re.search(r'requires-python = ">=3\.1\d"', _metadata(text))
@@ -75,3 +87,38 @@ def test_use_os_trust_store_injects(monkeypatch):
     monkeypatch.setitem(sys.modules, "truststore", fake)
     assert bridge_tls.use_os_trust_store() is True
     assert calls == [1]
+
+
+HOOK_PATHS = [p for p in ENTRY_POINTS if p.name in HOOKS]
+
+
+def test_every_hook_uses_the_launcher():
+    assert {p.name for p in HOOK_PATHS} == HOOKS
+
+
+@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
+@pytest.mark.parametrize("uv", ["missing", "exit2"])
+def test_hook_exits_zero_when_uv_fails(path, uv, tmp_path):
+    if uv == "missing":
+        bin_ = str(tmp_path / "nope" / "uv")
+    else:
+        bin_ = str(tmp_path / "uv")
+        Path(bin_).write_text("#!/bin/sh\necho 'error: resolve failed' >&2\nexit 2\n")
+        os.chmod(bin_, 0o755)
+    r = subprocess.run([str(path)], input='{"tool_name": "Bash", "tool_input": {}}',
+                       env=dict(os.environ, TELEGRAM_BRIDGE_UV=bin_),
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0
+    assert r.stdout == ""   # no decision: Claude Code falls back to its own prompt
+
+
+@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
+def test_hook_launcher_hands_stdin_and_args_to_python(path, tmp_path):
+    seen = tmp_path / "seen"
+    fake = tmp_path / "uv"
+    fake.write_text('#!/bin/sh\nprintf "%s|" "$@" > "{}"\ncat >> "{}"\n'.format(seen, seen))
+    fake.chmod(0o755)
+    r = subprocess.run([str(path), "extra"], input="STDIN", capture_output=True, text=True,
+                       env=dict(os.environ, TELEGRAM_BRIDGE_UV=str(fake)), timeout=30)
+    assert r.returncode == 0
+    assert seen.read_text() == "run|--script|--quiet|{}|extra|STDIN".format(path)
