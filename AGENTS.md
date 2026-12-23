@@ -101,8 +101,9 @@ ls ~/.local/state/telegram-bridge/registry/
 find /tmp/claude-telegram/sessions -name 'perm-pending.json' -o -name 'auq-pending.json'
 ```
 
-Copying a file over a running process is safe on its own; only the restart carries
-the risk.
+Replacing a file by rename (`cp f dest.tmp && mv dest.tmp dest`, as `install.sh` does)
+is safe while it runs; a plain `cp` over a hook that is mid-run can hand uv a
+half-written file. Only the router restart carries the bigger risk.
 
 ## Troubleshooting
 

@@ -229,11 +229,11 @@ and Claude Code reads exit 2 from a PreToolUse hook as "block" and from a Stop h
 as "keep going". Through the launcher the hook makes no decision instead, so Claude
 falls back to its normal permission prompt. The launcher also covers uv missing from
 `PATH`. One exception: a `/new` spawn runs in `dontAsk` mode with no prompt to fall
-back to, so there (`TELEGRAM_BRIDGE_SPAWNED` set) a failed permission hook denies the
-call rather than letting it through. The launcher forwards SIGTERM, SIGINT and
+back to, so there (`TELEGRAM_BRIDGE_SPAWNED` set) the permission hook denies the call
+when it can't start or hits an error, rather than letting it through. The launcher forwards SIGTERM, SIGINT and
 SIGHUP to uv, so a hook Claude Code cancels doesn't linger, and it is a single brace
-group that sh reads in full before starting uv, so copying a new hook file over a
-running one is safe. Register the hook files by path as before; nothing changes in
+group that sh reads in full before starting uv. uv reads the file again itself, so
+replace a hook by rename (`install.sh` does), not with an in-place `cp`. Register the hook files by path as before; nothing changes in
 `settings.json`.
 
 ## Claude Code wiring

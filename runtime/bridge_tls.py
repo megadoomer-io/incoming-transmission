@@ -1,3 +1,8 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["truststore>=0.10"]
+# ///
 # ----------------------------------------------------------------------------
 # "THE BEER-WARE LICENSE" (Revision 42):
 # Mike Dougherty owns this file. As long as you retain this notice you
@@ -12,7 +17,10 @@
 # swaps the ssl module's verification for the platform verifier.
 #
 # Each HTTPS entry point calls use_os_trust_store() from its __main__ block, so
-# importing a module (as the tests do) never changes global ssl state.
+# importing a module (as the tests do) never changes global ssl state. The shell
+# helpers run their inline Python through this file as a script
+# (`uv run --script bridge_tls.py - ARGS <<'PY'`), which gives them the same locked
+# environment and trust store without a network resolve.
 
 
 def use_os_trust_store():
@@ -25,3 +33,12 @@ def use_os_trust_store():
         return False
     truststore.inject_into_ssl()
     return True
+
+
+if __name__ == "__main__":
+    import sys
+
+    use_os_trust_store()
+    code = sys.stdin.read()
+    sys.argv = ["-"] + sys.argv[2:]
+    exec(compile(code, "<stdin>", "exec"), {"__name__": "__main__"})

@@ -6,18 +6,30 @@
 "true" '''\'
 # sh runs this block; Python sees a string. It always exits 0, so a uv that
 # can't start or resolve (exit 2 = "block" to a PreToolUse hook) never stops a
-# session. One brace group so sh parses it all before running uv. See README
-# "Hook launcher".
+# session. See README "Hook launcher" for the rest.
 {
-    "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@" 0<&0 &
+    exec 3<&0
+    pid= sig=
+    trap 'sig=1; [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null' HUP INT TERM
+    out=$(mktemp "${TMPDIR:-/tmp}/telegram-hook.XXXXXX" 2>/dev/null) || out=
+    if [ -n "$out" ]; then
+        "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@" <&3 3<&- >"$out" &
+    else
+        "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@" <&3 3<&- &
+    fi
     pid=$!
-    trap 'kill -TERM "$pid" 2>/dev/null' HUP INT TERM
     wait "$pid"; rc=$?
-    while kill -0 "$pid" 2>/dev/null; do wait "$pid"; rc=$?; done
+    while [ -n "$sig" ] && [ "$rc" -gt 128 ]; do sig=; wait "$pid"; rc=$?; done
+    said=
+    if [ -n "$out" ]; then
+        [ -s "$out" ] && said=1
+        cat "$out"; rm -f "$out"
+    fi
     # A spawned session runs dontAsk with no prompt to fall back to: fail closed.
-    if [ "$rc" -ne 0 ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}" ] \
-        && [ "${0##*/}" = telegram-permission-hook.py ]; then
-        printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook could not start (uv failed), and an unattended session has no prompt to fall back to."}}'
+    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
+        case "$out:$rc" in
+            ?*:*|:2|:126|:127) printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}' ;;
+        esac
     fi
     exit 0
 }
@@ -171,6 +183,14 @@ def decide(decision, reason, additional_context=None):
         out["hookSpecificOutput"]["additionalContext"] = additional_context
     print(json.dumps(out))
     sys.exit(0)
+
+
+def fail_safe(reason):
+    """A hook error. Abstain in an attended session, where Claude prompts; deny in a
+    /new spawn, which runs dontAsk with no prompt to fall back to."""
+    if os.environ.get("TELEGRAM_BRIDGE_SPAWNED"):
+        decide("deny", reason)
+    abstain()
 
 
 def spawned_mode():
@@ -402,7 +422,7 @@ def main():
     try:
         payload = json.load(sys.stdin)
     except Exception:
-        abstain()
+        fail_safe("bridge permission hook couldn't read the tool call")
 
     tool_name = str(payload.get("tool_name", ""))
     tool_input = payload.get("tool_input", {}) or {}
@@ -538,5 +558,5 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception:
-        # Absolute backstop: never block a tool call due to a hook bug.
-        abstain()
+        # Backstop: a hook bug never blocks an attended session's tool call.
+        fail_safe("bridge permission hook error")

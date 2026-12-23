@@ -40,6 +40,15 @@ echo
 
 mkdir -p "$PREFIX" "$BIN_DIR" "$STATE_DIR"
 
+# Replace a file by rename, so a hook that is running keeps reading the old copy
+# (a plain cp rewrites it in place under the reader).
+install_file() {
+    local src="$1" dest="$2" mode="${3:-}"
+    cp "$src" "$dest.tmp.$$"
+    [ -n "$mode" ] && chmod "$mode" "$dest.tmp.$$"
+    mv -f "$dest.tmp.$$" "$dest"
+}
+
 # 1. Runtime code + configs (everything except *.template / *.example and the
 #    lifecycle/ subdir, which is seeded separately below). The examples are seeded
 #    to their live names later, only if absent.
@@ -52,7 +61,10 @@ for f in "$REPO_DIR"/runtime/*; do
         com.telegram.bridge.plist) [ "$OS" = "Linux" ] && continue ;;
         telegram-bridge.service) [ "$OS" = "Linux" ] || continue ;;
     esac
-    cp "$f" "$PREFIX/$base"
+    case "$base" in
+        *.sh|*.py) install_file "$f" "$PREFIX/$base" +x ;;
+        *) install_file "$f" "$PREFIX/$base" ;;
+    esac
     echo "installed $PREFIX/$base"
 done
 
@@ -73,8 +85,6 @@ if [ -x "$UV_BIN" ]; then
         grep -q '^# /// script' "$s" || continue
         "$UV_BIN" sync --quiet --script "$s" || echo "WARNING: uv couldn't prepare $s" >&2
     done
-    "$UV_BIN" run --quiet --no-project --python '>=3.10' --with 'truststore>=0.10' python -c pass \
-        || echo "WARNING: uv couldn't prepare the shell helpers' truststore environment" >&2
     echo "prepared uv script environments"
 fi
 
@@ -130,11 +140,9 @@ for h in style start save end; do
 done
 
 # 4. Control CLI + SessionStart hook.
-cp "$REPO_DIR/bin/telegram-bridge" "$BIN_DIR/telegram-bridge"
-chmod +x "$BIN_DIR/telegram-bridge"
+install_file "$REPO_DIR/bin/telegram-bridge" "$BIN_DIR/telegram-bridge" +x
 echo "installed $BIN_DIR/telegram-bridge"
-cp "$REPO_DIR/hooks/telegram-self-register.py" "$PREFIX/telegram-self-register.py"
-chmod +x "$PREFIX/telegram-self-register.py"
+install_file "$REPO_DIR/hooks/telegram-self-register.py" "$PREFIX/telegram-self-register.py" +x
 echo "installed $PREFIX/telegram-self-register.py"
 
 cat <<EOF

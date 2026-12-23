@@ -39,12 +39,13 @@ TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-$(default_bin tmux)}"
 # "default" is tmux's own default socket name, matching a bare `tmux`.
 TMUX_CMD=("$TMUX_BIN" -L "${TELEGRAM_BRIDGE_TMUX_SOCKET:-default}")
 CLAUDE_BIN="${TELEGRAM_BRIDGE_CLAUDE:-$(default_bin claude)}"
-# Every Python helper below runs through uv. The Bot API calls use py_tls, whose
-# truststore verifies against the OS trust store (TLS-inspecting proxies rely on
-# it); local JSON work uses py, which needs no package resolution.
+# Every Python helper below runs through uv. The Bot API calls use py_tls, which
+# runs them through bridge_tls.py so truststore verifies against the OS trust store
+# (TLS-inspecting proxies rely on it); local JSON work uses py.
 UV_BIN="${TELEGRAM_BRIDGE_UV:-$(default_bin uv)}"
+BRIDGE_DIR="$(cd "$(dirname "$0")" && pwd)"
 py() { "$UV_BIN" run --quiet --no-project python "$@"; }
-py_tls() { "$UV_BIN" run --quiet --no-project --python '>=3.10' --with 'truststore>=0.10' python "$@"; }
+py_tls() { "$UV_BIN" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" "$@"; }
 # Rex: the CLI (launchd's PATH has none; ~/.local/bin/rex is the usual link), an
 # optional session to open blocks in, and the wrapper that loads the ~/env
 # credential layer. A `rex run` child starts from the Rex server's environment, so
@@ -169,8 +170,6 @@ else
     # leave a topicless session, so on total failure we abort the spawn instead.
     THREAD_ID="$(py_tls - "$CHAT_ID" "$topic_name" <<'PY'
 import json, os, sys, time, urllib.request
-import truststore
-truststore.inject_into_ssl()
 chat, name = sys.argv[1], sys.argv[2]
 tok = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN", "")
 data = json.dumps({"chat_id": int(chat), "name": name}).encode()
@@ -465,8 +464,6 @@ if [ "$rc" -ne 0 ]; then
     if [ -z "$ATTACH_THREAD" ] && [ -n "$CHAT_ID" ]; then
         py_tls - "$CHAT_ID" "$THREAD_ID" <<'PY' || true
 import json, os, sys, urllib.request
-import truststore
-truststore.inject_into_ssl()
 chat, thread = sys.argv[1], sys.argv[2]
 tok = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN", "")
 data = json.dumps({"chat_id": int(chat), "message_thread_id": int(thread)}).encode()

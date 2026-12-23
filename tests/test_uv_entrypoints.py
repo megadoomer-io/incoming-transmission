@@ -13,7 +13,6 @@
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -82,10 +81,24 @@ def test_shell_helpers_never_call_python_directly(path):
         assert not re.search(r"/usr/bin/python|(^|[\s(|;&])python3\s", code), "{}:{}".format(path.name, n)
 
 
-def test_shell_https_heredocs_inject_truststore():
-    for path in (ROOT / "runtime" / "telegram-send.sh", ROOT / "runtime" / "telegram-spawn.sh"):
-        text = path.read_text()
-        assert text.count("urlopen(") == text.count("truststore.inject_into_ssl()"), path.name
+def test_shell_https_heredocs_run_through_bridge_tls():
+    # Through the locked bridge_tls.py script, not `uv run --with`, which has no
+    # lock and revalidates the index (stalling when PyPI is unreachable).
+    send = (ROOT / "runtime" / "telegram-send.sh").read_text()
+    assert '"$UV" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" - "$text"' in send
+    spawn = (ROOT / "runtime" / "telegram-spawn.sh").read_text()
+    assert spawn.count("urlopen(") == spawn.count("py_tls - ")
+    for path in SHELL + [ROOT / "install.sh"]:
+        assert "--with" not in path.read_text(), path.name
+
+
+def test_bridge_tls_runs_stdin_code_with_args(tmp_path):
+    r = subprocess.run(["uv", "run", "--script", "--quiet", str(ROOT / "runtime" / "bridge_tls.py"),
+                        "-", "a", "b"],
+                       input="import sys, ssl\nprint(sys.argv, __name__)\nsys.exit(3)\n",
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 3
+    assert r.stdout == "['-', 'a', 'b'] __main__\n"
 
 
 def test_use_os_trust_store_without_truststore(monkeypatch):
@@ -102,38 +115,33 @@ def test_use_os_trust_store_injects(monkeypatch):
 
 
 HOOK_PATHS = [p for p in ENTRY_POINTS if p.name in HOOKS]
+PERMISSION_HOOK = ROOT / "runtime" / "telegram-permission-hook.py"
+# The launcher runs under whatever /bin/sh is: bash on macOS, dash on Debian/Ubuntu.
+SHELLS = [s for s in ("/bin/sh", "/bin/dash", "/bin/bash") if os.access(s, os.X_OK)]
+
+
+def _env(**extra):
+    """The caller's env minus bridge variables (a test run inside a bridged spawn
+    must not inherit TELEGRAM_BRIDGE_SPAWNED), plus extra."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TELEGRAM_BRIDGE_")}
+    env.update(extra)
+    return env
+
+
+def _fake_uv(tmp_path, body):
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\n" + body)
+    uv.chmod(0o755)
+    return str(uv)
+
+
+def _run_hook(shell, path, uv, stdin="{}", args=(), **extra):
+    return subprocess.run([shell, str(path), *args], input=stdin, capture_output=True,
+                          text=True, timeout=30, env=_env(TELEGRAM_BRIDGE_UV=uv, **extra))
 
 
 def test_every_hook_uses_the_launcher():
     assert {p.name for p in HOOK_PATHS} == HOOKS
-
-
-@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
-@pytest.mark.parametrize("uv", ["missing", "exit2"])
-def test_hook_exits_zero_when_uv_fails(path, uv, tmp_path):
-    if uv == "missing":
-        bin_ = str(tmp_path / "nope" / "uv")
-    else:
-        bin_ = str(tmp_path / "uv")
-        Path(bin_).write_text("#!/bin/sh\necho 'error: resolve failed' >&2\nexit 2\n")
-        os.chmod(bin_, 0o755)
-    r = subprocess.run([str(path)], input='{"tool_name": "Bash", "tool_input": {}}',
-                       env=dict(os.environ, TELEGRAM_BRIDGE_UV=bin_),
-                       capture_output=True, text=True, timeout=30)
-    assert r.returncode == 0
-    assert r.stdout == ""   # no decision: Claude Code falls back to its own prompt
-
-
-@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
-def test_hook_launcher_hands_stdin_and_args_to_python(path, tmp_path):
-    seen = tmp_path / "seen"
-    fake = tmp_path / "uv"
-    fake.write_text('#!/bin/sh\nprintf "%s|" "$@" > "{}"\ncat >> "{}"\n'.format(seen, seen))
-    fake.chmod(0o755)
-    r = subprocess.run([str(path), "extra"], input="STDIN", capture_output=True, text=True,
-                       env=dict(os.environ, TELEGRAM_BRIDGE_UV=str(fake)), timeout=30)
-    assert r.returncode == 0
-    assert seen.read_text() == "run|--script|--quiet|{}|extra|STDIN".format(path)
 
 
 def test_hooks_share_one_launcher():
@@ -141,35 +149,57 @@ def test_hooks_share_one_launcher():
     assert len(launchers) == 1 and "" not in launchers
 
 
-def _failing_uv(tmp_path):
-    uv = tmp_path / "uv"
-    uv.write_text("#!/bin/sh\nexit 2\n")
-    uv.chmod(0o755)
-    return str(uv)
-
-
+@pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
-def test_spawned_permission_hook_fails_closed(path, tmp_path):
-    # A /new spawn runs dontAsk with Bash(*): abstaining would let risky Bash run.
-    r = subprocess.run([str(path)], input="{}", capture_output=True, text=True, timeout=30,
-                       env=dict(os.environ, TELEGRAM_BRIDGE_UV=_failing_uv(tmp_path),
-                                TELEGRAM_BRIDGE_SPAWNED="1"))
+@pytest.mark.parametrize("uv", ["missing", "exit2"])
+def test_hook_exits_zero_when_uv_fails(shell, path, uv, tmp_path):
+    bin_ = (str(tmp_path / "nope" / "uv") if uv == "missing"
+            else _fake_uv(tmp_path, "echo 'error: resolve failed' >&2\nexit 2\n"))
+    r = _run_hook(shell, path, bin_, '{"tool_name": "Bash", "tool_input": {}}')
     assert r.returncode == 0
-    if path.name == "telegram-permission-hook.py":
+    assert r.stdout == ""   # no decision: Claude Code falls back to its own prompt
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
+def test_hook_launcher_hands_stdin_and_args_to_python(shell, path, tmp_path):
+    seen = tmp_path / "seen"
+    uv = _fake_uv(tmp_path, 'printf "%s|" "$@" > "{0}"\ncat >> "{0}"\necho OUT\n'.format(seen))
+    r = _run_hook(shell, path, uv, "STDIN", ("extra",))
+    assert r.returncode == 0
+    assert seen.read_text() == "run|--script|--quiet|{}|extra|STDIN".format(path)
+    assert r.stdout == "OUT\n"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
+def test_spawned_permission_hook_fails_closed(shell, path, tmp_path):
+    # A /new spawn runs dontAsk with Bash(*): abstaining would let risky Bash run.
+    r = _run_hook(shell, path, _fake_uv(tmp_path, "exit 2\n"), TELEGRAM_BRIDGE_SPAWNED="1")
+    assert r.returncode == 0
+    if path == PERMISSION_HOOK:
         out = json.loads(r.stdout)["hookSpecificOutput"]
         assert out["hookEventName"] == "PreToolUse" and out["permissionDecision"] == "deny"
     else:
         assert r.stdout == ""
 
 
-def test_launcher_forwards_sigterm_to_uv(tmp_path):
-    marker, ready, uv = tmp_path / "got-term", tmp_path / "ready", tmp_path / "uv"
-    uv.write_text('#!/bin/sh\ntrap \'touch "{}"; exit 143\' TERM\ntouch "{}"\n'
-                  'while :; do sleep 0.1; done\n'.format(marker, ready))
-    uv.chmod(0o755)
+@pytest.mark.parametrize("shell", SHELLS)
+def test_spawned_deny_never_follows_a_decision(shell, tmp_path):
+    allow = '{"hookSpecificOutput": {"permissionDecision": "allow"}}'
+    uv = _fake_uv(tmp_path, "echo '{}'\nexit 1\n".format(allow))
+    r = _run_hook(shell, PERMISSION_HOOK, uv, TELEGRAM_BRIDGE_SPAWNED="1")
+    assert r.stdout == allow + "\n"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_launcher_forwards_sigterm_to_uv(shell, tmp_path):
+    marker, ready = tmp_path / "got-term", tmp_path / "ready"
+    uv = _fake_uv(tmp_path, 'trap \'touch "{}"; exit 143\' TERM\ntouch "{}"\n'
+                            'while :; do sleep 0.1; done\n'.format(marker, ready))
     hook = next(p for p in HOOK_PATHS if p.name == "telegram-alert.py")
-    proc = subprocess.Popen([str(hook)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            env=dict(os.environ, TELEGRAM_BRIDGE_UV=str(uv)))
+    proc = subprocess.Popen([shell, str(hook)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env=_env(TELEGRAM_BRIDGE_UV=uv))
     for _ in range(100):
         if ready.exists():
             break
@@ -188,19 +218,36 @@ def test_launcher_forwards_sigterm_to_uv(tmp_path):
 UNLOCKED_OK = {"telegram-auq-mcp.py"}
 
 
+def _requirements(text):
+    """PEP 723 dependencies of a script, as a sorted list of strings."""
+    tomllib = pytest.importorskip("tomllib")
+    meta = "".join(line[2:] + "\n" for line in _metadata(text).splitlines())
+    return sorted(tomllib.loads(meta).get("dependencies", []))
+
+
 @pytest.mark.parametrize(
-    "path", [p for p in ENTRY_POINTS if re.search(r"dependencies = \[\s*#?\s*\"", _metadata(p.read_text()))],
-    ids=lambda p: p.name)
+    "path", [p for p in ENTRY_POINTS if _requirements(p.read_text())], ids=lambda p: p.name)
 def test_scripts_with_dependencies_are_locked(path):
     # Without a lock, uv revalidates the index on runs whose HTTP cache has gone
     # stale, so a hook stalls ~10s (then fails) whenever PyPI is unreachable.
+    tomllib = pytest.importorskip("tomllib")
     if path.name in UNLOCKED_OK:
         pytest.skip("locked separately; see UNLOCKED_OK")
     lock = path.with_name(path.name + ".lock")
     assert lock.exists(), "run: uv lock --script {}".format(path.relative_to(ROOT))
-    uv = shutil.which("uv")
-    if uv is None:
-        pytest.skip("uv not installed")
-    r = subprocess.run([uv, "lock", "--check", "--offline", "--quiet", "--script", str(path)],
-                       capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, r.stderr
+    manifest = tomllib.loads(lock.read_text())["manifest"]["requirements"]
+    locked = sorted("{}{}".format(r["name"], r.get("specifier", "")) for r in manifest)
+    assert locked == _requirements(path.read_text()), "stale lock: re-run uv lock --script"
+
+
+@pytest.mark.parametrize("spawned", [False, True])
+def test_permission_hook_error_fails_closed_only_in_spawns(spawned):
+    extra = {"TELEGRAM_BRIDGE_SPAWNED": "1"} if spawned else {}
+    r = subprocess.run([sys.executable, str(PERMISSION_HOOK)], input="not json",
+                       capture_output=True, text=True, timeout=30,
+                       env=_env(TELEGRAM_BRIDGE_BOT_TOKEN="0:test", **extra))
+    assert r.returncode == 0
+    if spawned:
+        assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    else:
+        assert r.stdout == ""
