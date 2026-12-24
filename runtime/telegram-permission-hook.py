@@ -125,8 +125,8 @@ import bridge_resolve  # shared pane-keyed resolver (pane option -> spawn env)
 
 GATED_FILE_TOOLS = {"Write", "Edit", "NotebookEdit"}
 # Unattended sessions (a /new spawn, a worker) wait this long, then deny. Attended
-# sessions wait without a deadline up to a backstop, then abstain
-# (bridge_resolve.wait_timeout; README "Wait policy"). Either wait is clamped this
+# sessions wait without a deadline up to a backstop, then hand the call to Claude
+# Code's own prompt (bridge_resolve.wait_timeout; README "Wait policy"). Either wait is clamped this
 # far under the hook's own `timeout` in settings.json, so the hook decides before
 # Claude Code gives up on it.
 UNATTENDED_WAIT_DEFAULT_S = 1700
@@ -184,7 +184,7 @@ def decide(decision, reason, additional_context=None):
     out = {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": decision,            # "allow" | "deny"
+            "permissionDecision": decision,            # "allow" | "deny" | "ask"
             "permissionDecisionReason": reason,
         }
     }
@@ -195,12 +195,23 @@ def decide(decision, reason, additional_context=None):
 
 
 def fail_safe(reason):
-    """A hook error, or a wait that ended unanswered. Abstain in an attended
-    session, so Claude Code shows its own prompt; deny in a /new spawn or worker,
-    which has no one at the prompt to fall back to."""
+    """An error before the hook knows the call is one it gates (this also runs in
+    non-bridge sessions). Abstain in an attended session; deny in a /new spawn or
+    worker, which has no one at the prompt to fall back to."""
     if bridge_resolve.unattended():
         decide("deny", reason)
     abstain()
+
+
+def unanswered(reason):
+    """A gated call the owner didn't answer: the wait ended, the request couldn't
+    be posted, the session went away, or the hook failed. Deny in a /new spawn or
+    worker. In an attended session return "ask", which shows Claude Code's own
+    prompt even when an allow rule such as Bash(*) matches; abstaining would let
+    that rule run the call unapproved."""
+    if bridge_resolve.unattended():
+        decide("deny", reason)
+    decide("ask", "Telegram bridge: {}; approve here instead.".format(reason))
 
 
 def spawned_mode():
@@ -481,7 +492,7 @@ def session_gone(reg_file, watch_pids):
 
 
 def _exit_on_signal(signum, frame):
-    raise SystemExit(0)
+    unanswered("the bridge permission hook was interrupted")
 
 
 def hook_timeout_s(cwd=None):
@@ -587,16 +598,25 @@ def main():
     if not is_gated(tool_name, tool_input):
         abstain()
 
-    # Already taught "always allow" for this exact call? Don't re-ask.
-    if matches_persisted(tool_name, tool_input, read_persisted_rules()):
-        decide("allow", "covered by a persisted bridge allow-rule (always-allow)")
+    try:
+        # Already taught "always allow" for this exact call? Don't re-ask.
+        if matches_persisted(tool_name, tool_input, read_persisted_rules()):
+            decide("allow", "covered by a persisted bridge allow-rule (always-allow)")
+        ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir)
+    except SystemExit:
+        raise
+    except Exception:
+        unanswered("bridge permission hook error")
 
+
+def ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir):
+    """Post the approval request for a gated call and wait for the decision."""
     try:
         chat_id = json.loads(STATE_FILE.read_text()).get("chat_id")
     except Exception:
         chat_id = None
     if chat_id is None:
-        fail_safe("the bridge has no Telegram chat to ask in")
+        unanswered("the bridge has no Telegram chat to ask in")
 
     pending_file = session_dir / "perm-pending.json"
     answer_file = session_dir / "perm-answer.json"
@@ -628,7 +648,7 @@ def main():
         waiter_file.write_text(json.dumps({"req": req, "pid": os.getpid()}))
         pending_file.write_text(json.dumps(pending))
     except OSError:
-        fail_safe("couldn't record the pending approval")
+        unanswered("couldn't record the pending approval")
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, _exit_on_signal)
 
@@ -672,7 +692,7 @@ def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
                 "run tests\" / \"n use --dry-run first\"). {}".format(
                     summarize(tool_name, tool_input), wait_note(timeout_s, finite_deny)),
                 reply_markup=perm_keyboard(thread_id, req)):
-        fail_safe("couldn't post the approval request to Telegram")
+        unanswered("couldn't post the approval request to Telegram")
 
     def finish(decision, reason, note):
         ctx = None
@@ -692,7 +712,7 @@ def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
         time.sleep(POLL_INTERVAL_S)
         gone = gone + 1 if session_gone(reg_file, watch) else 0
         if gone >= GONE_CHECKS:
-            fail_safe("the session stopped waiting for this approval")
+            unanswered("the session stopped waiting for this approval")
         if live_pending(pending_file) is None:
             # A concurrent waiter finished (or died) and its record is gone or
             # stale; put ours back so typed replies and arming reach this request.
@@ -709,7 +729,10 @@ def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
             send(token, chat_id, thread_id, "✅ Approved, running.")
             finish("allow", "approved by owner via Telegram", note)
         if decision in ("always", "always-allow", "a"):
-            rule = persist_always_allow(tool_name, tool_input)
+            try:
+                rule = persist_always_allow(tool_name, tool_input)
+            except Exception:
+                rule = None
             send(token, chat_id, thread_id,
                  "✅ Always allowing {}.".format(rule) if rule
                  else "✅ Approved (couldn't persist a narrow rule; allowed once).")
@@ -723,14 +746,17 @@ def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
         send(token, chat_id, thread_id, "⏱ Approval timed out, denied.")
         decide("deny", "approval request timed out after {}s".format(int(timeout_s)))
     # Attended backstop (or the settings.json timeout clamp): no "timed out"
-    # message; abstain so Claude Code shows its own prompt.
-    abstain()
+    # message; Claude Code's own prompt takes over.
+    unanswered("no answer from Telegram after {}s".format(int(timeout_s)))
 
 
 if __name__ == "__main__":
     try:
-        import bridge_tls
-        bridge_tls.use_os_trust_store()
+        try:
+            import bridge_tls
+            bridge_tls.use_os_trust_store()
+        except Exception:
+            pass  # a gated call's send then fails and ends in "ask" or deny
         main()
     except SystemExit:
         raise

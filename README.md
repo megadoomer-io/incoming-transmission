@@ -243,7 +243,7 @@ depends on who is at the session:
 
 | Session | Wait | When nobody answers |
 |---------|------|---------------------|
-| Attended (you started it, or `/telegram`-attached it) | until answered, up to `TELEGRAM_BRIDGE_ATTENDED_WAIT_S` (default 604500s, 5 minutes under 7 days; `0` = no limit) | the hook abstains with no Telegram message, so Claude Code shows its own prompt; the AUQ MCP returns `timed_out`, also silently |
+| Attended (you started it, or `/telegram`-attached it) | until answered, up to `TELEGRAM_BRIDGE_ATTENDED_WAIT_S` (default 604500s, 5 minutes under 7 days; `0` = no limit) | the hook returns `ask` with no Telegram message, so Claude Code shows its own prompt; the AUQ MCP returns `timed_out`, also silently |
 | Unattended: a `/new` spawn (`TELEGRAM_BRIDGE_SPAWNED`) or a worker (`CLAUDE_WORKER_KEY`) | `TELEGRAM_BRIDGE_UNATTENDED_WAIT_S`, default 1700s (permission hook, AUQ MCP) or 600s (legacy AUQ hook) | explicit deny, and a "timed out" / "no answer" message in the topic |
 
 Unattended waits stay finite because a hook that outlives its `timeout` in
@@ -251,9 +251,10 @@ Unattended waits stay finite because a hook that outlives its `timeout` in
 `dontAsk` mode with `Bash(*)` allowed would then run the call ungated. For the same
 reason, in a spawn or worker every ending of the permission hook is a deny: a
 timeout, an error, a failed send, or the session going away. In an attended session
-every ending other than your Deny tap abstains, so Claude Code falls back to its
-on-screen prompt (or, for a call your own allow rules cover, runs it as it would
-without the bridge).
+every such ending returns `ask`, so Claude Code shows its on-screen prompt even for
+a call an allow rule such as `Bash(*)` covers; only your Deny tap denies. The
+launcher still abstains when uv can't start, since the hook never ran, and so do
+errors before the hook knows the call is one it gates.
 
 The hook reads its own `timeout` from `~/.claude/settings.json` (600s when unset)
 and finishes before it: 100s early when unattended, 300s early when attended. An

@@ -123,8 +123,8 @@ def hook(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "send", fake_send)
     monkeypatch.setenv("TELEGRAM_BRIDGE_BOT_TOKEN", "t")
 
-    def run(capsys, tool_input=None):
-        payload = {"tool_name": "Write",
+    def run(capsys, tool_input=None, tool_name="Write"):
+        payload = {"tool_name": tool_name,
                    "tool_input": tool_input or {"file_path": "/x", "content": "y"}}
         monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(
             read=lambda *a: json.dumps(payload)))
@@ -211,19 +211,52 @@ def test_worker_is_unattended(hook, capsys, monkeypatch):
     assert run(capsys)["permissionDecision"] == "deny"
 
 
-def test_attended_backstop_abstains_without_timeout_message(hook, capsys, monkeypatch):
+def test_attended_backstop_asks_without_timeout_message(hook, capsys, monkeypatch):
     mod, session_dir, _, sent, run = hook
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0.3")
-    assert run(capsys) is None          # Claude Code shows its own prompt
+    assert run(capsys)["permissionDecision"] == "ask"   # Claude Code's own prompt
     assert not any("timed out" in t for t in _texts(sent))
     assert sorted(f.name for f in session_dir.iterdir()) == []
 
 
-def test_attended_session_gone_abstains(hook, capsys, monkeypatch):
+def test_risky_bash_backstop_asks(hook, capsys, monkeypatch):
+    # Under a Bash(*) allow rule, abstaining would let this run with no prompt;
+    # "ask" makes Claude Code prompt regardless (that part is Claude Code's).
+    mod, session_dir, _, sent, run = hook
+    monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0.3")
+    out = run(capsys, {"command": "git push --force origin main"}, tool_name="Bash")
+    assert out is not None and out["permissionDecision"] == "ask"
+
+
+def test_safe_bash_still_abstains(hook, capsys, monkeypatch):
+    mod, session_dir, _, sent, run = hook
+    assert run(capsys, {"command": "ls -la"}, tool_name="Bash") is None
+    assert sent == []
+
+
+def test_attended_session_gone_asks(hook, capsys, monkeypatch):
     mod, session_dir, reg_file, sent, run = hook
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0")
     threading.Timer(0.2, reg_file.unlink).start()
-    assert run(capsys) is None
+    assert run(capsys)["permissionDecision"] == "ask"
+
+
+@pytest.mark.parametrize("marker", [None, "CLAUDE_WORKER_KEY"])
+def test_error_after_gating(hook, capsys, monkeypatch, marker):
+    mod, session_dir, _, sent, run = hook
+    if marker:
+        monkeypatch.setenv(marker, "w")
+
+    def boom(*a, **k):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(mod, "wait_for_answer", boom)
+    assert run(capsys)["permissionDecision"] == ("deny" if marker else "ask")
+
+
+def test_deny_tap_still_denies_when_attended(hook, capsys, monkeypatch):
+    mod, session_dir, _, sent, run = hook
+    _answer_when_pending(session_dir, lambda req: [{"decision": "deny", "req": req}])
+    assert run(capsys)["permissionDecision"] == "deny"
 
 
 @pytest.mark.parametrize("marker", [None, "TELEGRAM_BRIDGE_SPAWNED", "CLAUDE_WORKER_KEY"])
@@ -233,10 +266,7 @@ def test_send_failure(hook, capsys, monkeypatch, marker):
         monkeypatch.setenv(marker, "1")
     monkeypatch.setattr(mod, "send", lambda *a, **k: False)
     out = run(capsys)
-    if marker:
-        assert out["permissionDecision"] == "deny"
-    else:
-        assert out is None
+    assert out["permissionDecision"] == ("deny" if marker else "ask")
     assert sorted(f.name for f in session_dir.iterdir()) == []
 
 
@@ -246,8 +276,7 @@ def test_missing_chat_id(hook, capsys, monkeypatch, tmp_path, marker):
     if marker:
         monkeypatch.setenv(marker, "w")
     (tmp_path / "state.json").write_text("{}")
-    out = run(capsys)
-    assert (out["permissionDecision"] == "deny") if marker else (out is None)
+    assert run(capsys)["permissionDecision"] == ("deny" if marker else "ask")
 
 
 def test_wait_clamped_under_registered_hook_timeout(hook, capsys, monkeypatch, tmp_path):
@@ -257,7 +286,7 @@ def test_wait_clamped_under_registered_hook_timeout(hook, capsys, monkeypatch, t
          "command": "~/.telegram-bridge/telegram-permission-hook.py"}]}]}}))
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0")
     t0 = time.monotonic()
-    assert run(capsys) is None          # attended clamp abstains
+    assert run(capsys)["permissionDecision"] == "ask"   # attended clamp
     assert time.monotonic() - t0 < 5
     monkeypatch.setenv("TELEGRAM_BRIDGE_SPAWNED", "1")
     assert run(capsys)["permissionDecision"] == "deny"
@@ -673,3 +702,25 @@ def test_stale_pending_from_dead_waiter_is_replaced(hook, capsys, monkeypatch):
         return [{"decision": "allow", "req": req}]
     _answer_when_pending(session_dir, answer)
     assert run(capsys)["permissionDecision"] == "allow"
+
+
+@pytest.mark.parametrize("marker", [None, "TELEGRAM_BRIDGE_SPAWNED"])
+def test_signal_while_waiting_decides(hook, capsys, monkeypatch, marker):
+    mod, session_dir, _, sent, run = hook
+    if marker:
+        monkeypatch.setenv(marker, "1")
+    monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0")
+    monkeypatch.setattr(mod.time, "sleep", lambda s: mod._exit_on_signal(15, None))
+    assert run(capsys)["permissionDecision"] == ("deny" if marker else "ask")
+    assert sorted(f.name for f in session_dir.iterdir()) == []
+
+
+def test_always_allow_persist_failure_allows_once(hook, capsys, monkeypatch):
+    mod, session_dir, _, sent, run = hook
+
+    def boom(*a):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(mod, "persist_always_allow", boom)
+    _answer_when_pending(session_dir, lambda req: [{"decision": "always", "req": req}])
+    assert run(capsys)["permissionDecision"] == "allow"
+    assert any("allowed once" in t for t in _texts(sent))

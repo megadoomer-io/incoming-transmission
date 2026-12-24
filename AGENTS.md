@@ -70,8 +70,9 @@ first-time setup and templating; for an incremental change:
   `run --script` keeps that). `bridge_tls.py` must sit beside every HTTPS entry
   point (router, hooks, AUQ MCP, `bridge_bind.py`), which import it from their
   `__main__` block, and beside `telegram-send.sh` and `telegram-spawn.sh`, which run
-  their inline Python through it. A missing one makes the alert hook go quiet and
-  the permission hook abstain (deny, in a `/new` spawn). The hook files start with a `#!/bin/sh` launcher that calls uv
+  their inline Python through it. A missing one makes the alert hook go quiet. The
+  permission hook abstains without `bridge_resolve.py` and returns "ask" on a gated
+  call without `bridge_tls.py`; both deny in a `/new` spawn or worker. The hook files start with a `#!/bin/sh` launcher that calls uv
   and always exits 0 (README "Hook launcher"); keep it when editing their headers.
   Copy each script's `.py.lock` with it, and re-run `uv lock --script <file>` after
   changing its inline dependencies.
