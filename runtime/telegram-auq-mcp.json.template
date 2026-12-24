@@ -2,6 +2,7 @@
   "mcpServers": {
     "telegram": {
       "command": "__UV__",
+      "timeout": 604800000,
       "args": [
         "run",
         "--quiet",

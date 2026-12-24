@@ -97,7 +97,9 @@ whether or not someone is at the pane).
 (resolves the topic from the registry by cwd; instant no-op otherwise), and routes
 `Write` / `Edit` / `NotebookEdit`, **risky** Bash, and any non-allowlisted `mcp__*`
 to the topic with **Approve / Always allow / Approve+note / Deny / Deny+redirect**
-buttons, blocking until you answer (auto-deny after ~28 min). A hook `deny` overrides
+buttons, blocking until you answer: without a deadline in an attended session,
+or until an auto-deny after ~28 min in a `/new` spawn or worker (README
+[Wait policy](../README.md#wait-policy)). A hook `deny` overrides
 even a broad `Bash(*)` allow. Decisions ride a `perm-pending.json` /
 `perm-answer.json` side channel (the router translates a tap or typed reply into the
 answer file); the owner's free-text note/redirect is delivered to the session via the

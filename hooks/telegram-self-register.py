@@ -28,8 +28,8 @@
         [ -s "$out" ] && said=1
         cat "$out"
     fi
-    # A spawned session runs dontAsk with no prompt to fall back to: fail closed.
-    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
+    # A spawn or worker runs with no one at the prompt to fall back to: fail closed.
+    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}${CLAUDE_WORKER_KEY:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
         printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}'
     fi
     exit 0

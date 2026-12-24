@@ -28,8 +28,8 @@
         [ -s "$out" ] && said=1
         cat "$out"
     fi
-    # A spawned session runs dontAsk with no prompt to fall back to: fail closed.
-    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
+    # A spawn or worker runs with no one at the prompt to fall back to: fail closed.
+    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}${CLAUDE_WORKER_KEY:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
         printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}'
     fi
     exit 0
@@ -85,7 +85,10 @@ from pathlib import Path
 
 import bridge_resolve  # shared pane-keyed resolver (pane option -> spawn env)
 
-WAIT_TIMEOUT_S = 600          # per-question wait for a phone tap; never auto-picks
+# Per-question wait for a phone tap in an unattended session; never auto-picks.
+# The hook only acts in a /new spawn, so in practice the wait is always finite
+# (bridge_resolve.wait_timeout; README "Wait policy").
+UNATTENDED_WAIT_DEFAULT_S = 600
 POLL_INTERVAL_S = 2
 
 STATE_DIR = Path(os.environ.get(
@@ -274,6 +277,8 @@ def main():
 
     answers_map = {}      # question text -> chosen label / typed value
     total = len(questions)
+    finite = bridge_resolve.unattended()
+    timeout_s = bridge_resolve.wait_timeout(UNATTENDED_WAIT_DEFAULT_S)
 
     for qidx, q in enumerate(questions):
         options = q.get("options", []) or []
@@ -283,8 +288,8 @@ def main():
              reply_markup=build_keyboard(q, thread_id, qidx))
 
         chosen = None
-        deadline = time.monotonic() + WAIT_TIMEOUT_S
-        while time.monotonic() < deadline and chosen is None:
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        while chosen is None and (deadline is None or time.monotonic() < deadline):
             time.sleep(POLL_INTERVAL_S)
             if line_count() <= baseline:
                 continue
@@ -318,13 +323,14 @@ def main():
 
         if chosen is None:
             # No answer: do NOT fabricate. Block the tool and tell the model.
-            send(token, chat_id, thread_id,
-                 "⏱ No answer in {}m — not picking for you.".format(
-                     round(WAIT_TIMEOUT_S / 60)))
+            if finite:
+                send(token, chat_id, thread_id,
+                     "⏱ No answer in {}m — not picking for you.".format(
+                         round(timeout_s / 60)))
             deny("The user did not answer this AskUserQuestion within {}s. Do NOT "
                  "assume or pick an answer on their behalf. If you still need it, "
                  "call AskUserQuestion again to re-post the question; otherwise "
-                 "stop and wait for the user.".format(WAIT_TIMEOUT_S))
+                 "stop and wait for the user.".format(int(timeout_s)))
         send(token, chat_id, thread_id, "✓ Recorded: {}".format(chosen))
         answers_map[str(q.get("question", "Q{}".format(qidx + 1)))] = chosen
 

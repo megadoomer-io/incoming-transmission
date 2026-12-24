@@ -70,8 +70,9 @@ first-time setup and templating; for an incremental change:
   `run --script` keeps that). `bridge_tls.py` must sit beside every HTTPS entry
   point (router, hooks, AUQ MCP, `bridge_bind.py`), which import it from their
   `__main__` block, and beside `telegram-send.sh` and `telegram-spawn.sh`, which run
-  their inline Python through it. A missing one makes the alert hook go quiet and
-  the permission hook abstain (deny, in a `/new` spawn). The hook files start with a `#!/bin/sh` launcher that calls uv
+  their inline Python through it. A missing one makes the alert hook go quiet. The
+  permission hook abstains without `bridge_resolve.py` and returns "ask" on a gated
+  call without `bridge_tls.py`; both deny in a `/new` spawn or worker. The hook files start with a `#!/bin/sh` launcher that calls uv
   and always exits 0 (README "Hook launcher"); keep it when editing their headers.
   Copy each script's `.py.lock` with it, and re-run `uv lock --script <file>` after
   changing its inline dependencies.
@@ -91,6 +92,10 @@ first-time setup and templating; for an incremental change:
   with `systemctl --user restart telegram-bridge`. A clean start logs
   `telegram-router up` and `registered N bot commands` in
   `~/.local/state/telegram-bridge/router.log`.
+- **`telegram-auq-mcp.json`** is rendered from `runtime/telegram-auq-mcp.json.template`
+  by `install.sh`, not copied. After a template change (such as its per-server
+  `"timeout"`), re-run `install.sh` or edit the rendered file to match. Spawns read
+  it at launch, so running sessions keep the old one.
 - **`skill/telegram-bridge/SKILL.md`** needs no deploy when the installed skill is a
   stub that `@`-references the repo working tree; edits are live.
 

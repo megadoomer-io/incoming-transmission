@@ -52,6 +52,7 @@
 
 import json
 import os
+import subprocess
 
 import bridge_backend
 
@@ -179,6 +180,80 @@ def resolve(env=None, pane_option_reader=read_pane_option, log=None,
     its inbox / session_dir."""
     return resolve_topic(env=env, pane_option_reader=pane_option_reader, log=log,
                          rex_block_reader=rex_block_reader)
+
+
+# --- how long a phone-answered prompt waits -----------------------------------
+#
+# An attended session (someone at the terminal or on the phone) waits for the
+# answer with no deadline, or up to a large configurable backstop. An unattended
+# session (a /new spawn, or a rex-spawn-worker worker) keeps a finite wait that
+# ends in an explicit deny: there, a hook that outlives its settings.json timeout
+# falls through to the normal permission flow, and dontAsk with Bash(*) allowed
+# would then run the call ungated. See README "Wait policy".
+ENV_ATTENDED_WAIT = "TELEGRAM_BRIDGE_ATTENDED_WAIT_S"
+ENV_UNATTENDED_WAIT = "TELEGRAM_BRIDGE_UNATTENDED_WAIT_S"
+# Five minutes under the 7-day limits Claude Code is configured with (the
+# permission hook's `timeout`, the AUQ MCP's per-server `timeout`), so the waiter
+# returns on its own instead of being killed.
+ATTENDED_WAIT_DEFAULT_S = 7 * 24 * 3600 - 300
+
+
+def unattended(env=None):
+    """True for a /new spawn (TELEGRAM_BRIDGE_SPAWNED, the same marker the hook
+    launcher's fail-closed branch reads) or a worker (CLAUDE_WORKER_KEY)."""
+    env = os.environ if env is None else env
+    return bool(env.get("TELEGRAM_BRIDGE_SPAWNED") or env.get("CLAUDE_WORKER_KEY"))
+
+
+def env_seconds(env, name):
+    """A numeric env var, or None when unset or not a number."""
+    try:
+        return float((env.get(name) or "").strip())
+    except ValueError:
+        return None
+
+
+def wait_timeout(unattended_default_s, env=None):
+    """Seconds to wait for a phone answer, or None for no deadline.
+
+    Unattended: TELEGRAM_BRIDGE_UNATTENDED_WAIT_S if it is a positive number, else
+    the caller's default. Always finite. Attended: TELEGRAM_BRIDGE_ATTENDED_WAIT_S
+    (default ATTENDED_WAIT_DEFAULT_S); 0 or less means no deadline."""
+    env = os.environ if env is None else env
+    if unattended(env):
+        v = env_seconds(env, ENV_UNATTENDED_WAIT)
+        return v if v is not None and v > 0 else float(unattended_default_s)
+    v = env_seconds(env, ENV_ATTENDED_WAIT)
+    if v is None:
+        return float(ATTENDED_WAIT_DEFAULT_S)
+    return v if v > 0 else None
+
+
+def pid_alive(pid):
+    """True if pid names a live process (pid 1 and junk count as dead)."""
+    return _pid_alive(pid)
+
+
+def _parent_of(pid):
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(int(pid))],
+                             capture_output=True, text=True, timeout=5).stdout
+        return int(out.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def launcher_pids(depth=3):
+    """This process's nearest ancestors (uv, the sh hook launcher, and whatever
+    started it), stopping at pid 1. A waiter polls them: if one dies, whoever asked
+    has gone away."""
+    pids, pid = [], os.getpid()
+    for _ in range(depth):
+        pid = os.getppid() if pid == os.getpid() else _parent_of(pid)
+        if not pid or pid <= 1:
+            break
+        pids.append(pid)
+    return pids
 
 
 def _which_path():

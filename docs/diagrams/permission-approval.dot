@@ -1,7 +1,8 @@
 // Tier-2 Permission Approval (spawned_mode: "risk-tiered", the default)
 // Applies to EVERY bridge session — a /new spawn or a /telegram-attached session
 // alike. A dangerous tool call is routed to the topic as tappable buttons; the hook
-// blocks until you answer (or auto-denies after ~28 min). The gate is
+// blocks until you answer. Unanswered, a /new spawn or worker auto-denies after ~28
+// min; an attended session hands the call to Claude Code's own prompt. The gate is
 // bridge-MEMBERSHIP (the session's topic, resolved by cwd), not how it started.
 //
 // Render: dot -Tsvg permission-approval.dot -o permission-approval.svg
@@ -25,7 +26,7 @@ digraph permission_approval {
     allowrule [label="allow (no round-trip)", fillcolor="#e6f4ea"];
 
     post      [label="post preview to topic — buttons:\nApprove · Always allow · Approve+note\nDeny · Deny+redirect", fillcolor="#e8f0fe", color="#1a73e8"];
-    block     [label="hook BLOCKS on perm-answer.json\n(auto-deny after ~28 min)"];
+    block     [label="hook BLOCKS on perm-answer.json\n(attended: no deadline;\nspawn/worker: auto-deny after ~28 min)"];
     answer    [label="you tap / type; router writes\nperm-answer.json (note → inbox)"];
 
     decide    [label="decision", shape=diamond, fillcolor="#fffde7"];
@@ -41,5 +42,7 @@ digraph permission_approval {
     persisted -> post      [label="no"];
     post -> block -> answer -> decide;
     decide -> allow [label="approve /\nalways allow"];
-    decide -> deny  [label="deny / timeout"];
+    decide -> deny  [label="deny tap /\nspawn or worker\ntimeout"];
+    decide -> askcc [label="attended: no answer,\nsend failure or error"];
+    askcc     [label="ask → Claude Code's own prompt\n(even if an allow rule matches)", fillcolor="#fff4e5"];
 }

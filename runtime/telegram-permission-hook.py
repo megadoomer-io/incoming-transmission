@@ -28,8 +28,8 @@
         [ -s "$out" ] && said=1
         cat "$out"
     fi
-    # A spawned session runs dontAsk with no prompt to fall back to: fail closed.
-    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
+    # A spawn or worker runs with no one at the prompt to fall back to: fail closed.
+    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}${CLAUDE_WORKER_KEY:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
         printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}'
     fi
     exit 0
@@ -113,7 +113,9 @@
 import fnmatch
 import json
 import os
+import secrets
 import shlex
+import signal
 import sys
 import time
 import urllib.request
@@ -122,12 +124,18 @@ from pathlib import Path
 import bridge_resolve  # shared pane-keyed resolver (pane option -> spawn env)
 
 GATED_FILE_TOOLS = {"Write", "Edit", "NotebookEdit"}
-# How long to wait for the owner to answer before self-resolving (deny). Generous
-# on purpose: the owner may be away from their phone (driving, in a meeting). Must
-# stay BELOW the hook's `timeout` in settings.json (1800s) so the hook resolves
-# gracefully (sends a "timed out" message + explicit deny) before CC kills it.
-WAIT_TIMEOUT_S = 1700
+# Unattended sessions (a /new spawn, a worker) wait this long, then deny. Attended
+# sessions wait without a deadline up to a backstop, then hand the call to Claude
+# Code's own prompt (bridge_resolve.wait_timeout; README "Wait policy"). Either wait is clamped this
+# far under the hook's own `timeout` in settings.json, so the hook decides before
+# Claude Code gives up on it.
+UNATTENDED_WAIT_DEFAULT_S = 1700
+UNATTENDED_MARGIN_S = 100
+ATTENDED_MARGIN_S = 300
+HOOK_TIMEOUT_DEFAULT_S = 600        # Claude Code's default for a command hook
 POLL_INTERVAL_S = 2
+# Consecutive polls that must see the session gone before the hook gives up.
+GONE_CHECKS = 2
 
 STATE_DIR = Path(os.environ.get(
     "TELEGRAM_BRIDGE_STATE_DIR",
@@ -176,7 +184,7 @@ def decide(decision, reason, additional_context=None):
     out = {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": decision,            # "allow" | "deny"
+            "permissionDecision": decision,            # "allow" | "deny" | "ask"
             "permissionDecisionReason": reason,
         }
     }
@@ -187,11 +195,23 @@ def decide(decision, reason, additional_context=None):
 
 
 def fail_safe(reason):
-    """A hook error. Abstain in an attended session, where Claude prompts; deny in a
-    /new spawn, which runs dontAsk with no prompt to fall back to."""
-    if os.environ.get("TELEGRAM_BRIDGE_SPAWNED"):
+    """An error before the hook knows the call is one it gates (this also runs in
+    non-bridge sessions). Abstain in an attended session; deny in a /new spawn or
+    worker, which has no one at the prompt to fall back to."""
+    if bridge_resolve.unattended():
         decide("deny", reason)
     abstain()
+
+
+def unanswered(reason):
+    """A gated call the owner didn't answer: the wait ended, the request couldn't
+    be posted, the session went away, or the hook failed. Deny in a /new spawn or
+    worker. In an attended session return "ask", which shows Claude Code's own
+    prompt even when an allow rule such as Bash(*) matches; abstaining would let
+    that rule run the call unapproved."""
+    if bridge_resolve.unattended():
+        decide("deny", reason)
+    decide("ask", "Telegram bridge: {}; approve here instead.".format(reason))
 
 
 def spawned_mode():
@@ -224,8 +244,9 @@ def send(token, chat_id, thread_id, text, reply_markup=None):
         headers={"Content-Type": "application/json"})
     try:
         urllib.request.urlopen(req, timeout=20).read()
+        return True
     except Exception:
-        pass  # best-effort; a failed send must not crash the hook
+        return False  # a failed send must not crash the hook
 
 
 def mcp_allow_patterns():
@@ -401,18 +422,129 @@ def summarize(tool_name, tool_input):
     return "{} {}".format(tool_name, fp)
 
 
-def perm_keyboard(thread_id):
-    """Five-button decision keyboard. callback_data is perm:<kind>:<thread>:
+def perm_keyboard(thread_id, req):
+    """Five-button decision keyboard. callback_data is perm:<kind>:<thread>:<req>:
     y=approve, n=deny, a=always-allow, ym=approve+note (arm), nm=deny+redirect (arm).
     The router translates a tap into perm-answer.json (or arms perm-pending for the
-    two +note kinds)."""
+    two +note kinds), and refuses a tap whose req is no longer the pending one."""
+    def cb(kind):
+        return "perm:{}:{}:{}".format(kind, thread_id, req)
     return {"inline_keyboard": [
-        [{"text": "✅ Approve", "callback_data": "perm:y:{}".format(thread_id)},
-         {"text": "⛔ Deny", "callback_data": "perm:n:{}".format(thread_id)}],
-        [{"text": "✅ Always allow", "callback_data": "perm:a:{}".format(thread_id)}],
-        [{"text": "✍️ Approve + note", "callback_data": "perm:ym:{}".format(thread_id)},
-         {"text": "✍️ Deny + redirect", "callback_data": "perm:nm:{}".format(thread_id)}],
+        [{"text": "✅ Approve", "callback_data": cb("y")},
+         {"text": "⛔ Deny", "callback_data": cb("n")}],
+        [{"text": "✅ Always allow", "callback_data": cb("a")}],
+        [{"text": "✍️ Approve + note", "callback_data": cb("ym")},
+         {"text": "✍️ Deny + redirect", "callback_data": cb("nm")}],
     ]}
+
+
+def wait_note(timeout_s, finite_deny):
+    """The approval message's last line: what happens if nobody answers."""
+    if finite_deny:
+        return "Auto-deny in {}s.".format(int(timeout_s))
+    if timeout_s is None:
+        return "I'll wait for your answer (no time limit)."
+    if timeout_s < 3600:
+        return "I'll wait for your answer (up to {}m).".format(round(timeout_s / 60))
+    return "I'll wait for your answer (up to {}h).".format(round(timeout_s / 3600))
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def live_pending(path):
+    """The pending record at path if its waiter is still running, else None. A
+    record without a pid counts as live."""
+    rec = read_json(path)
+    if not isinstance(rec, dict):
+        return None
+    pid = rec.get("pid")
+    if pid is not None and not bridge_resolve.pid_alive(pid):
+        return None
+    return rec
+
+
+def release_pending(path, req):
+    """Remove the pending record if it is still ours (another waiter may have
+    replaced it)."""
+    rec = read_json(path)
+    if isinstance(rec, dict) and rec.get("req") == req:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def session_gone(reg_file, watch_pids):
+    """True once the asker has gone away: the hook launcher or uv exited, the
+    session's registry entry was removed, or its recorded claude process died."""
+    if any(not bridge_resolve.pid_alive(pid) for pid in watch_pids):
+        return True
+    reg = read_json(reg_file)
+    if not isinstance(reg, dict):
+        return True
+    cpid = reg.get("claude_pid")
+    return bool(cpid) and not bridge_resolve.pid_alive(cpid)
+
+
+def _exit_on_signal(signum, frame):
+    unanswered("the bridge permission hook was interrupted")
+
+
+def hook_timeout_s(cwd=None):
+    """The `timeout` this hook is registered with (the smallest, if registered more
+    than once) in the user's settings or the project's at cwd. Claude Code's
+    default when the registration isn't found, since a timeout is always in force."""
+    found = []
+    project = ()
+    if cwd:
+        project = tuple(Path(cwd) / ".claude" / n
+                        for n in ("settings.json", "settings.local.json"))
+    for sf in SETTINGS_FILES + project:
+        try:
+            entries = json.loads(sf.read_text()).get("hooks", {}).get("PreToolUse", [])
+        except Exception:
+            continue
+        for entry in entries if isinstance(entries, list) else []:
+            for h in (entry or {}).get("hooks", []) or []:
+                if "telegram-permission-hook" in str((h or {}).get("command", "")):
+                    try:
+                        found.append(float(h.get("timeout", HOOK_TIMEOUT_DEFAULT_S)))
+                    except (TypeError, ValueError):
+                        found.append(float(HOOK_TIMEOUT_DEFAULT_S))
+    return min(found) if found else float(HOOK_TIMEOUT_DEFAULT_S)
+
+
+def sweep_dead_waiters(session_dir):
+    """Remove per-request files left by waiters that were killed before cleanup."""
+    for wf in session_dir.glob("perm-wait-*.json"):
+        if live_pending(wf) is None:
+            req = wf.name[len("perm-wait-"):-len(".json")]
+            for f in (wf, session_dir / "perm-answer-{}.json".format(req)):
+                try:
+                    f.unlink()
+                except FileNotFoundError:
+                    pass
+    for af in session_dir.glob("perm-answer-*.json"):
+        req = af.name[len("perm-answer-"):-len(".json")]
+        if not (session_dir / "perm-wait-{}.json".format(req)).exists():
+            try:
+                af.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def clamp_to_hook(timeout_s, finite_deny, limit):
+    """Bound a wait (None = no deadline) to finish before the hook timeout."""
+    if limit is None:
+        return timeout_s
+    margin = UNATTENDED_MARGIN_S if finite_deny else ATTENDED_MARGIN_S
+    cap = max(limit - margin, limit / 2)
+    return cap if timeout_s is None else min(timeout_s, cap)
 
 
 def main():
@@ -466,44 +598,103 @@ def main():
     if not is_gated(tool_name, tool_input):
         abstain()
 
-    # Already taught "always allow" for this exact call? Don't re-ask.
-    if matches_persisted(tool_name, tool_input, read_persisted_rules()):
-        decide("allow", "covered by a persisted bridge allow-rule (always-allow)")
+    try:
+        # Already taught "always allow" for this exact call? Don't re-ask.
+        if matches_persisted(tool_name, tool_input, read_persisted_rules()):
+            decide("allow", "covered by a persisted bridge allow-rule (always-allow)")
+        ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir)
+    except SystemExit:
+        raise
+    except Exception:
+        unanswered("bridge permission hook error")
 
+
+def ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir):
+    """Post the approval request for a gated call and wait for the decision."""
     try:
         chat_id = json.loads(STATE_FILE.read_text()).get("chat_id")
     except Exception:
-        abstain()
+        chat_id = None
     if chat_id is None:
-        abstain()
+        unanswered("the bridge has no Telegram chat to ask in")
 
     pending_file = session_dir / "perm-pending.json"
     answer_file = session_dir / "perm-answer.json"
-    try:
-        answer_file.unlink()           # clear any stale answer
-    except FileNotFoundError:
-        pass
-    # Tell the router a permission answer is awaited for this topic, so it routes a
-    # typed reply (and the +note arming) into perm-answer.json. Removed below.
-    try:
-        session_dir.mkdir(parents=True, exist_ok=True)
-        pending_file.write_text(json.dumps({
-            "thread_id": thread_id, "tool": tool_name,
-            "summary": summarize(tool_name, tool_input)[:160], "armed": None}))
-    except OSError:
-        abstain()
+    reg_file = REGISTRY_DIR / "{}.json".format(thread_id)
+    finite_deny = bridge_resolve.unattended()
+    timeout_s = clamp_to_hook(bridge_resolve.wait_timeout(UNATTENDED_WAIT_DEFAULT_S),
+                              finite_deny, hook_timeout_s(payload.get("cwd")))
+    req = secrets.token_hex(4)
+    # One file per waiter, so the router accepts taps on any live request even
+    # when a parallel one owns perm-pending.json; taps answer into a per-request
+    # file. perm-answer.json carries typed replies for the current request.
+    waiter_file = session_dir / "perm-wait-{}.json".format(req)
+    req_answer_file = session_dir / "perm-answer-{}.json".format(req)
+    pending = {"thread_id": thread_id, "tool": tool_name,
+               "summary": summarize(tool_name, tool_input)[:160], "armed": None,
+               "req": req, "pid": os.getpid()}
 
-    send(token, chat_id, thread_id,
-         "\U0001F510 Approval needed:\n{}\n\nTap a button, or reply (e.g. \"y also run "
-         "tests\" / \"n use --dry-run first\"). Auto-deny in {}s.".format(
-             summarize(tool_name, tool_input), WAIT_TIMEOUT_S),
-         reply_markup=perm_keyboard(thread_id))
-
-    def finish(decision, reason, note):
+    sweep_dead_waiters(session_dir)
+    # A leftover answer belongs to nobody unless another waiter is live.
+    if live_pending(pending_file) is None:
         try:
-            pending_file.unlink()
+            answer_file.unlink()
         except FileNotFoundError:
             pass
+    # Tell the router a permission answer is awaited for this topic, so it routes a
+    # typed reply (and the +note arming) into perm-answer.json.
+    try:
+        session_dir.mkdir(parents=True, exist_ok=True)
+        waiter_file.write_text(json.dumps({"req": req, "pid": os.getpid()}))
+        pending_file.write_text(json.dumps(pending))
+    except OSError:
+        unanswered("couldn't record the pending approval")
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _exit_on_signal)
+
+    try:
+        wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
+                        pending_file, (req_answer_file, answer_file), reg_file,
+                        timeout_s, finite_deny)
+    finally:
+        release_pending(pending_file, req)
+        for f in (waiter_file, req_answer_file):
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def take_answer(answer_files, req):
+    """Consume and return the first answer for req (or with no req), else None.
+    An answer naming another request is left for its waiter."""
+    for f in answer_files:
+        if not f.exists():
+            continue
+        rec = read_json(f)
+        if not isinstance(rec, dict):
+            rec = {}
+        if rec.get("req") not in (None, req):
+            continue
+        try:
+            f.unlink()
+        except FileNotFoundError:
+            pass
+        return rec
+    return None
+
+
+def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
+                    pending_file, answer_files, reg_file, timeout_s, finite_deny):
+    req = pending["req"]
+    if not send(token, chat_id, thread_id,
+                "\U0001F510 Approval needed:\n{}\n\nTap a button, or reply (e.g. \"y also "
+                "run tests\" / \"n use --dry-run first\"). {}".format(
+                    summarize(tool_name, tool_input), wait_note(timeout_s, finite_deny)),
+                reply_markup=perm_keyboard(thread_id, req)):
+        unanswered("couldn't post the approval request to Telegram")
+
+    def finish(decision, reason, note):
         ctx = None
         if note:
             if decision == "deny":
@@ -514,26 +705,34 @@ def main():
                        "inbox. Read your inbox for it.")
         decide(decision, reason, ctx)
 
-    deadline = time.monotonic() + WAIT_TIMEOUT_S
-    while time.monotonic() < deadline:
+    watch = bridge_resolve.launcher_pids()
+    gone = 0
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    while deadline is None or time.monotonic() < deadline:
         time.sleep(POLL_INTERVAL_S)
-        if not answer_file.exists():
+        gone = gone + 1 if session_gone(reg_file, watch) else 0
+        if gone >= GONE_CHECKS:
+            unanswered("the session stopped waiting for this approval")
+        if live_pending(pending_file) is None:
+            # A concurrent waiter finished (or died) and its record is gone or
+            # stale; put ours back so typed replies and arming reach this request.
+            try:
+                pending_file.write_text(json.dumps(pending))
+            except OSError:
+                pass
+        rec = take_answer(answer_files, req)
+        if rec is None:
             continue
-        try:
-            rec = json.loads(answer_file.read_text())
-        except Exception:
-            rec = {}
-        try:
-            answer_file.unlink()
-        except FileNotFoundError:
-            pass
         decision = str(rec.get("decision", "")).strip().lower()
         note = rec.get("note") or ""
         if decision in ("allow", "approve", "y", "yes"):
             send(token, chat_id, thread_id, "✅ Approved, running.")
             finish("allow", "approved by owner via Telegram", note)
         if decision in ("always", "always-allow", "a"):
-            rule = persist_always_allow(tool_name, tool_input)
+            try:
+                rule = persist_always_allow(tool_name, tool_input)
+            except Exception:
+                rule = None
             send(token, chat_id, thread_id,
                  "✅ Always allowing {}.".format(rule) if rule
                  else "✅ Approved (couldn't persist a narrow rule; allowed once).")
@@ -541,20 +740,23 @@ def main():
         if decision in ("deny", "n", "no", "reject"):
             send(token, chat_id, thread_id, "⛔ Denied.")
             finish("deny", "denied by owner via Telegram", note)
-        # Unrecognized record: keep waiting until timeout.
+        # Unrecognized record: keep waiting.
 
-    try:
-        pending_file.unlink()
-    except FileNotFoundError:
-        pass
-    send(token, chat_id, thread_id, "⏱ Approval timed out, denied.")
-    decide("deny", "approval request timed out after {}s".format(WAIT_TIMEOUT_S))
+    if finite_deny:
+        send(token, chat_id, thread_id, "⏱ Approval timed out, denied.")
+        decide("deny", "approval request timed out after {}s".format(int(timeout_s)))
+    # Attended backstop (or the settings.json timeout clamp): no "timed out"
+    # message; Claude Code's own prompt takes over.
+    unanswered("no answer from Telegram after {}s".format(int(timeout_s)))
 
 
 if __name__ == "__main__":
     try:
-        import bridge_tls
-        bridge_tls.use_os_trust_store()
+        try:
+            import bridge_tls
+            bridge_tls.use_os_trust_store()
+        except Exception:
+            pass  # a gated call's send then fails and ends in "ask" or deny
         main()
     except SystemExit:
         raise
