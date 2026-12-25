@@ -440,7 +440,9 @@ Key design points:
   per-repo window names aren't clobbered by the running process name.
 - **Env injection**: the daemon runs under launchd with a minimal env, so
   `telegram-spawn.sh` injects `TELEGRAM_BRIDGE_BOT_TOKEN`, `PATH`, `HOME`, and
-  `TELEGRAM_BRIDGE_SPAWNED=1` into the pane.
+  `TELEGRAM_BRIDGE_SPAWNED=1` into the pane, plus `GSTACK_SESSION_KIND=spawned`
+  so gstack's guard hooks warn instead of returning "ask" (a hook's "ask" is a
+  native prompt nobody can answer from the phone, even under `dontAsk`).
 
 ## Permissions in bridge sessions (Tier 2)
 

@@ -364,6 +364,9 @@ ENV_WRAP=(
     # durable record; this env var closes the spawn-startup race.
     "TELEGRAM_BRIDGE_THREAD_ID=$THREAD_ID"
     "TELEGRAM_BRIDGE_UV=$UV_BIN"
+    # Other hooks' "ask" renders a native prompt nobody can answer from the phone.
+    # gstack's guards read this and downgrade asks to warnings (hard denies stay).
+    "GSTACK_SESSION_KIND=spawned"
     "HOME=$HOME"
 )
 
