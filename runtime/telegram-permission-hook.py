@@ -85,7 +85,8 @@
 #                                                drop table, ...); safe Bash abstains
 #                                                so the Bash(*) floor runs it
 #   - any mcp__* tool NOT covered by the user's settings allowlist
-# Everything else abstains (the floor). WebFetch is intentionally NOT gated here:
+# Allowlisted MCP and the bridge's own AskUserQuestion get an explicit allow (see
+# mcp_allow_reason). Everything else abstains (the floor). WebFetch is intentionally NOT gated here:
 # allow-listed domains run via the engine, others are auto-denied by dontAsk.
 #
 # RICH ANSWERS over a dedicated side channel (NOT the task inbox), mirroring the
@@ -274,6 +275,24 @@ def mcp_allowlisted(tool_name, patterns):
         if tool_name == p or fnmatch.fnmatch(tool_name, p):
             return True
     return False
+
+
+BRIDGE_AUQ_TOOL = "mcp__telegram__AskUserQuestion"
+
+
+def mcp_allow_reason(tool_name, patterns):
+    """Reason to explicitly allow an ungated MCP call, or None.
+
+    Abstaining isn't enough: ~/.claude/settings.local.json is one of
+    SETTINGS_FILES, but Claude Code only reads it as a project file when cwd is
+    $HOME, so under dontAsk an MCP allowed only there is denied everywhere else.
+    The bridge's own AskUserQuestion is the phone channel, so it's always allowed.
+    """
+    if tool_name == BRIDGE_AUQ_TOOL:
+        return "Bridge session: the bridge's own AskUserQuestion (answered on the phone)."
+    if tool_name.startswith("mcp__") and mcp_allowlisted(tool_name, patterns):
+        return "Bridge session: MCP tool is on the owner's user-level allowlist."
+    return None
 
 
 # --- persisted "always allow" rules (the bridge's own, auditable floor) -------
@@ -595,6 +614,10 @@ def main():
         abstain()
 
     # --- risk-tiered / ask: gate the dangerous set, floor everything else ---
+    if is_mcp:
+        reason = mcp_allow_reason(tool_name, mcp_allow_patterns())
+        if reason:
+            decide("allow", reason)
     if not is_gated(tool_name, tool_input):
         abstain()
 
