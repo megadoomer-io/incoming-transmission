@@ -523,8 +523,9 @@ gated despite a global Bash allowlist. (NOTE: the gate is bridge-MEMBERSHIP, not
   registry entry) so they don't accumulate; closing is reversible, so reopen one if
   you want it back.
 - **Tier-2 coverage**: `Write`/`Edit`/`NotebookEdit`, **risky** Bash, and any
-  non-allowlisted `mcp__*` route to Telegram for approval. Safe Bash, reads, and
-  allowlisted MCP run via the engine. WebFetch is not gated by the hook (an
+  non-allowlisted `mcp__*` route to Telegram for approval. Safe Bash and reads run
+  via the engine; allowlisted MCP and the bridge's own AskUserQuestion get an
+  explicit hook allow, so `dontAsk` can't deny them. WebFetch is not gated by the hook (an
   allowlisted domain runs; a non-allowlisted one is auto-denied by `dontAsk` in spawns).
 - **Typed replies during a pending approval are the answer**: while a permission
   prompt is open, a typed message is routed to `perm-answer.json` (interpreted as the

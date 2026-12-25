@@ -35,16 +35,28 @@
 #       session dies between drain and ack, the offset isn't advanced and the lock
 #       goes stale -> the lines are re-drained next cycle (at-least-once, no loss).
 #
+#   telegram-inbox.sh end <thread>
+#       The /end teardown: post "Session detached.", close the forum topic, drop
+#       the registry entry, and retire this window if the bridge spawned it
+#       (TELEGRAM_BRIDGE_SPAWNED=1; tmux pane or Rex block, per kill_old). Run it
+#       from the session's own shell so $TMUX_PANE / $REX_BLOCK name THIS window.
+#       One allowlisted command, so a remote /end never needs a native prompt
+#       (a raw delete of the registry file trips destructive-command guards).
+#
 # Stdlib bash + coreutils + jq (already a bridge dependency). macOS/Linux.
 
 set -euo pipefail
 
+USAGE="usage: telegram-inbox.sh drain|ack|end <thread_id>"
 CMD="${1:-}"
 THREAD="${2:-}"
 if [ -z "$CMD" ] || [ -z "$THREAD" ]; then
-    echo "usage: telegram-inbox.sh drain|ack <thread_id>" >&2
+    echo "$USAGE" >&2
     exit 2
 fi
+case "$THREAD" in
+    *[!0-9]*) echo "telegram-inbox: thread id must be numeric" >&2; exit 2 ;;
+esac
 
 SESS="/tmp/claude-telegram/sessions/$THREAD"
 INBOX="$SESS/inbox.jsonl"
@@ -108,8 +120,62 @@ case "$CMD" in
         fi
         rmdir "$LOCK" 2>/dev/null || true
         ;;
+    end)
+        BRIDGE_DIR="$(cd "$(dirname "$0")" && pwd)"
+        STATE_DIR="${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}"
+        REG="$STATE_DIR/registry/$THREAD.json"
+        rc=0
+        chat="$(jq -r '.chat_id // empty' "$STATE_DIR/state.json" 2>/dev/null || true)"
+        if [ -n "$chat" ] && [ -n "${TELEGRAM_BRIDGE_BOT_TOKEN:-}" ]; then
+            "$BRIDGE_DIR/telegram-send.sh" "$chat" "$THREAD" "Session detached." \
+                || echo "telegram-inbox: detach message failed" >&2
+            TG_API="${TELEGRAM_BRIDGE_API:-https://api.telegram.org}/bot${TELEGRAM_BRIDGE_BOT_TOKEN}/closeForumTopic" \
+            TG_CHAT="$chat" TG_THREAD="$THREAD" \
+            "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" - <<'PY' \
+                || echo "telegram-inbox: closeForumTopic failed (the router's reconcile sweep closes it later)" >&2
+import json, os, sys, urllib.request
+data = json.dumps({"chat_id": os.environ["TG_CHAT"],
+                   "message_thread_id": int(os.environ["TG_THREAD"])}).encode()
+req = urllib.request.Request(os.environ["TG_API"], data=data,
+                             headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=30) as r:
+    if not json.load(r).get("ok"):
+        sys.exit(1)
+PY
+        else
+            echo "telegram-inbox: no chat_id or bot token; skipping detach message and topic close" >&2
+        fi
+        if ! rm -f "$REG"; then
+            echo "telegram-inbox: could not remove $REG" >&2
+            rc=1
+        fi
+        if [ "${TELEGRAM_BRIDGE_SPAWNED:-}" = 1 ]; then
+            kill_old="$(jq -r '.kill_old // false' "$CONF" 2>/dev/null || echo false)"
+            TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-tmux}"
+            REX_BIN="${TELEGRAM_BRIDGE_REX:-rex}"
+            if [ -n "${TMUX_PANE:-}" ]; then
+                # Target the pane explicitly; a bare rename hits the active window.
+                if [ "$kill_old" = true ]; then
+                    "$TMUX_BIN" kill-window -t "$TMUX_PANE" || rc=1
+                else
+                    # Clear the binding so a later session in this pane can't inherit it.
+                    "$TMUX_BIN" set-option -pu -t "$TMUX_PANE" @telegram_thread_id || true
+                    name="$("$TMUX_BIN" display-message -t "$TMUX_PANE" -p '#W' || true)"
+                    "$TMUX_BIN" rename-window -t "$TMUX_PANE" "DEAD - ${name:-$(basename "$PWD")}" || rc=1
+                fi
+            elif [ -n "${REX_BLOCK:-}" ]; then
+                # Never call these with an empty block id: it targets the focused block.
+                if [ "$kill_old" = true ]; then
+                    "$REX_BIN" block close "$REX_BLOCK" || rc=1
+                else
+                    "$REX_BIN" block rename "$REX_BLOCK" "DEAD - $(basename "$PWD")" || rc=1
+                fi
+            fi
+        fi
+        exit "$rc"
+        ;;
     *)
-        echo "usage: telegram-inbox.sh drain|ack <thread_id>" >&2
+        echo "$USAGE" >&2
         exit 2
         ;;
 esac
