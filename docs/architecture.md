@@ -107,7 +107,7 @@ trusted inbox.
 
 > The default is `spawned_mode: "risk-tiered"`; `auto-allow` (fully autonomous, no
 > round-trip) and `defer` (attended sessions keep Claude Code's own permission flow;
-> unattended ones stay risk-tiered) are opt-in. The gate is bridge-membership, not how the session started.
+> `/new` spawns stay risk-tiered) are opt-in. The gate is bridge-membership, not how the session started.
 
 ## Regenerating the diagrams
 

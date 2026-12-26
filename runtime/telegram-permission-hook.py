@@ -81,11 +81,11 @@
 #   "auto-allow"            -- never bother the owner: gated tools auto-run,
 #                              AskUserQuestion-style MCP is denied so the model
 #                              decides itself. (The old fully-autonomous posture.)
-#   "defer"                 -- attended sessions: abstain on everything except the
-#                              bridge's own AskUserQuestion, so Claude Code's
-#                              permission mode decides. An explicit allow would skip
-#                              auto mode's classifier. Unattended sessions (spawns,
-#                              workers) behave as risk-tiered.
+#   "defer"                 -- abstain on everything except the bridge's own
+#                              AskUserQuestion, so Claude Code's permission mode
+#                              decides. An explicit allow would skip auto mode's
+#                              classifier. /new spawns (dontAsk) behave as
+#                              risk-tiered; attended sessions and workers defer.
 #
 # Gated set (the "dangerous" tier):
 #   - Write, Edit, NotebookEdit                 (file mutations; never allow-listed)
@@ -611,10 +611,11 @@ def main():
 
     mode = spawned_mode()
 
-    # --- defer posture: an attended session keeps Claude Code's own permission
-    # flow (auto mode's classifier, allow/ask rules); unattended ones fall through
-    # to risk-tiered, since nobody is at the keyboard to answer a native prompt.
-    if mode == "defer" and not bridge_resolve.unattended():
+    # --- defer posture: keep Claude Code's own permission flow (auto mode's
+    # classifier, allow/ask rules). A /new spawn falls through to risk-tiered: it
+    # runs dontAsk, where abstaining lets anything on the allowlist run unchecked.
+    # Workers run in auto mode, so the classifier still reviews their calls.
+    if mode == "defer" and not os.environ.get("TELEGRAM_BRIDGE_SPAWNED"):
         if tool_name == BRIDGE_AUQ_TOOL:
             decide("allow", mcp_allow_reason(tool_name, ()))
         abstain()
