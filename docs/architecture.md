@@ -106,7 +106,8 @@ answer file); the owner's free-text note/redirect is delivered to the session vi
 trusted inbox.
 
 > The default is `spawned_mode: "risk-tiered"`; `auto-allow` (fully autonomous, no
-> round-trip) is opt-in. The gate is bridge-membership, not how the session started.
+> round-trip) and `defer` (attended sessions keep Claude Code's own permission flow;
+> unattended ones stay risk-tiered) are opt-in. The gate is bridge-membership, not how the session started.
 
 ## Regenerating the diagrams
 

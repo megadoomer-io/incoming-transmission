@@ -724,3 +724,39 @@ def test_always_allow_persist_failure_allows_once(hook, capsys, monkeypatch):
     _answer_when_pending(session_dir, lambda req: [{"decision": "always", "req": req}])
     assert run(capsys)["permissionDecision"] == "allow"
     assert any("allowed once" in t for t in _texts(sent))
+
+
+# --- defer posture -----------------------------------------------------------
+
+def _defer(hook):
+    mod = hook[0]
+    mod.PERMISSIONS_FILE.write_text(json.dumps({"spawned_mode": "defer"}))
+
+
+@pytest.mark.parametrize("tool_name,tool_input", [
+    ("Write", None),
+    ("Bash", {"command": "git push --force origin main"}),
+    ("mcp__plugin_github_github__merge_pull_request", {"pullNumber": 1}),
+])
+def test_defer_attended_abstains(hook, capsys, tool_name, tool_input):
+    _defer(hook)
+    _, _, _, sent, run = hook
+    assert run(capsys, tool_input, tool_name=tool_name) is None
+    assert sent == []
+
+
+def test_defer_attended_allows_bridge_auq(hook, capsys):
+    _defer(hook)
+    mod, _, _, sent, run = hook
+    out = run(capsys, {"questions": []}, tool_name=mod.BRIDGE_AUQ_TOOL)
+    assert out["permissionDecision"] == "allow"
+
+
+def test_defer_unattended_still_gates(hook, capsys, monkeypatch):
+    _defer(hook)
+    _, _, _, sent, run = hook
+    monkeypatch.setenv("TELEGRAM_BRIDGE_SPAWNED", "1")
+    monkeypatch.setenv("TELEGRAM_BRIDGE_UNATTENDED_WAIT_S", "0.2")
+    out = run(capsys)
+    assert out["permissionDecision"] == "deny"
+    assert sent, "unattended defer should route the gated call to the phone"
