@@ -38,7 +38,7 @@ uv_bin() {
     local bin c real
     bin="$(resolve_bin "${TELEGRAM_BRIDGE_UV:-}" uv)"
     if [ -z "$bin" ] && [ -z "${TELEGRAM_BRIDGE_UV:-}" ]; then
-        for c in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv "$HOME/.cargo/bin/uv"; do
+        for c in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv "$HOME/.nix-profile/bin/uv" "$HOME/.cargo/bin/uv"; do
             [ -x "$c" ] && { bin="$c"; break; }
         done
     fi

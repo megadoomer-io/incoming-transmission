@@ -12,11 +12,14 @@
     pid= sig= out=
     trap 'rm -f "$out"' EXIT
     trap 'sig=1; [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null' HUP INT TERM
+    # A pinned uv that has since moved (e.g. a Homebrew uv replaced by Nix) falls
+    # back to uv on PATH instead of failing every call.
+    uv=${TELEGRAM_BRIDGE_UV:-uv}; command -v "$uv" >/dev/null 2>&1 || uv=uv
     out=$(mktemp "${TMPDIR:-/tmp}/telegram-hook.XXXXXX" 2>/dev/null) || out=
     if [ -n "$out" ]; then
-        "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@" <&3 3<&- >"$out" &
+        "$uv" run --script --quiet "$0" "$@" <&3 3<&- >"$out" &
     else
-        "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$0" "$@" <&3 3<&- &
+        "$uv" run --script --quiet "$0" "$@" <&3 3<&- &
     fi
     pid=$!
     [ -n "$sig" ] && kill -TERM "$pid" 2>/dev/null

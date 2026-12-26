@@ -420,3 +420,54 @@ def test_shell_nullpid_dead_pane_past_grace_but_handoff_untouched(monkeypatch, t
     mod.reconcile_sessions_topics(chat_id=42)
     assert closed == []
     assert (reg / "100.json").exists()
+
+
+# --- a topic Telegram rejects (deleted / bad id) stops being retried ---------
+
+def _http_error(code, desc):
+    import io
+    import urllib.error
+    body = io.BytesIO(json.dumps({"ok": False, "description": desc}).encode())
+    return urllib.error.HTTPError("https://api.telegram.org", code, "err", {}, body)
+
+
+def test_close_forum_topic_400_is_gone(monkeypatch):
+    mod = _load_router()
+    logs = []
+    monkeypatch.setattr(mod, "log", logs.append)
+
+    def boom(*a, **k):
+        raise _http_error(400, "Bad Request: TOPIC_ID_INVALID")
+    monkeypatch.setattr(mod, "api_call", boom)
+    assert mod.close_forum_topic(42, 19694) == "gone"
+    assert "TOPIC_ID_INVALID" in logs[-1]
+
+
+def test_close_forum_topic_transient_errors_retry(monkeypatch):
+    import urllib.error
+    mod = _load_router()
+    monkeypatch.setattr(mod, "log", lambda *a: None)
+
+    def server_error(*a, **k):
+        raise _http_error(502, "Bad Gateway")
+    monkeypatch.setattr(mod, "api_call", server_error)
+    assert mod.close_forum_topic(42, 1) is False
+
+    def offline(*a, **k):
+        raise urllib.error.URLError("no route")
+    monkeypatch.setattr(mod, "api_call", offline)
+    assert mod.close_forum_topic(42, 1) is False
+
+
+def test_shell_gone_topic_marked_closed_so_sweeps_stop(monkeypatch, tmp_path):
+    mod = _load_router()
+    _shell_env(mod, monkeypatch, tmp_path)
+    (tmp_path / "topics.json").write_text(json.dumps(
+        {"19694": {"thread_id": 19694, "state": "open", "created_at": 0}}))
+    monkeypatch.setattr(mod, "close_forum_topic", lambda chat_id, tid: "gone")
+    sent = []
+    monkeypatch.setattr(mod, "send_message", lambda *a, **k: sent.append(a))
+    mod.reconcile_sessions_topics(chat_id=42)
+    assert mod.load_ledger()["19694"]["state"] == "closed"
+    mod.reconcile_sessions_topics(chat_id=42)                  # next sweep: nothing to do
+    assert len(sent) == 1

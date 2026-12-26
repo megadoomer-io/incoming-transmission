@@ -184,7 +184,7 @@ On Linux, `telegram-bridge start` renders a `systemd --user` unit into
   without `tmux` unless the spawn backend is `rex`.
 - **uv.** The unit runs the router as `<uv> run --script`, with uv resolved the same
   way (`TELEGRAM_BRIDGE_UV` overrides; otherwise `PATH`, then `~/.local/bin`,
-  `/opt/homebrew/bin` and `~/.cargo/bin`). `start` refuses to run without it.
+  `/opt/homebrew/bin`, `~/.nix-profile/bin` and `~/.cargo/bin`). `start` refuses to run without it.
 - Logs go to the same `~/.local/state/telegram-bridge/router.log`
   (`telegram-bridge log`); `journalctl --user -u telegram-bridge` shows unit
   start/stop events.
@@ -207,7 +207,9 @@ The router gets an absolute path baked into its launchd plist or systemd unit at
 `TELEGRAM_BRIDGE_UV`; spawned sessions get uv's directory on their `PATH` and the
 same variable. `start` resolves an asdf shim to the binary behind it and refuses a
 uv that doesn't run with a minimal `PATH`. Re-run `telegram-bridge restart` after
-moving or upgrading uv.
+moving or upgrading uv. Until then, hooks, helpers and new spawns fall back to `uv`
+on `PATH` when the pinned path no longer exists, so running spawns aren't locked
+out; the router itself still needs the restart (or a symlink at the old path).
 
 Each script with dependencies has a lockfile beside it (`<script>.py.lock`, from
 `uv lock --script`). Without one, uv revalidates PyPI's index whenever its HTTP

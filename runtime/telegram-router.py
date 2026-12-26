@@ -2045,14 +2045,29 @@ def close_forum_topic(chat_id, thread_id):
     """closeForumTopic — CLOSE (not delete) a forum topic. Reversible (an owner can
     reopen it), which is why reconciliation closes orphans always-on while the
     delete-reaper stays opt-in. Best-effort; returns True only on an ok response so
-    the caller marks the ledger closed only when the close actually landed."""
+    the caller marks the ledger closed only when the close actually landed.
+
+    A 400 (topic deleted, already closed, bad id) won't succeed on retry, so it
+    returns "gone", which callers treat as closed; otherwise every reconcile sweep
+    re-alerts and re-closes the same dead topic forever."""
     try:
         r = api_call("closeForumTopic",
                      {"chat_id": chat_id, "message_thread_id": thread_id})
         return bool(r.get("ok"))
+    except urllib.error.HTTPError as e:
+        desc = _http_error_description(e)
+        log("WARN closeForumTopic {}: {} {}".format(thread_id, e, desc))
+        return "gone" if e.code == 400 else False
     except (urllib.error.URLError, OSError) as e:
         log("WARN closeForumTopic {}: {}".format(thread_id, e))
         return False
+
+
+def _http_error_description(e):
+    try:
+        return json.loads(e.read().decode() or "{}").get("description") or ""
+    except (ValueError, OSError, AttributeError):
+        return ""
 
 
 def _reconcile_plan(entries, ledger, now_epoch, grace_seconds):
