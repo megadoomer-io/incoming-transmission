@@ -18,6 +18,7 @@ text="${3:?usage: telegram-send.sh <chat_id> <thread_id|-> <text>}"
 # bridge_tls.py runs the Python below with truststore active, so HTTPS verifies
 # against the OS trust store (TLS inspection proxies add their root CA there).
 UV="${TELEGRAM_BRIDGE_UV:-uv}"
+command -v "$UV" >/dev/null 2>&1 || UV=uv   # pinned uv moved: use PATH
 BRIDGE_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 api="https://api.telegram.org/bot${TELEGRAM_BRIDGE_BOT_TOKEN}/sendMessage"

@@ -283,3 +283,17 @@ def test_launcher_leaves_no_temp_file(shell, tmp_path):
     tmp.mkdir()
     r = _run_hook(shell, PERMISSION_HOOK, _fake_uv(tmp_path, "echo hi\n"), TMPDIR=str(tmp))
     assert r.stdout == "hi\n" and list(tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("path", HOOK_PATHS, ids=lambda p: p.name)
+def test_moved_pinned_uv_falls_back_to_path(shell, path, tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "uv").write_text("#!/bin/sh\necho '{\"from\": \"path-uv\"}'\n")
+    (bindir / "uv").chmod(0o755)
+    r = subprocess.run([shell, str(path)], input="{}", capture_output=True, text=True, timeout=30,
+                       env=_env(TELEGRAM_BRIDGE_UV=str(tmp_path / "gone" / "uv"),
+                                PATH="{}:/usr/bin:/bin".format(bindir)))
+    assert r.returncode == 0
+    assert "path-uv" in r.stdout

@@ -42,7 +42,8 @@ CLAUDE_BIN="${TELEGRAM_BRIDGE_CLAUDE:-$(default_bin claude)}"
 # Every Python helper below runs through uv. The Bot API calls use py_tls, which
 # runs them through bridge_tls.py so truststore verifies against the OS trust store
 # (TLS-inspecting proxies rely on it); local JSON work uses py.
-UV_BIN="${TELEGRAM_BRIDGE_UV:-$(default_bin uv)}"
+UV_BIN="${TELEGRAM_BRIDGE_UV:-}"
+[ -n "$UV_BIN" ] && [ -x "$UV_BIN" ] || UV_BIN="$(default_bin uv)"   # unset or moved
 BRIDGE_DIR="$(cd "$(dirname "$0")" && pwd)"
 py() { "$UV_BIN" run --quiet --no-project python "$@"; }
 py_tls() { "$UV_BIN" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" "$@"; }

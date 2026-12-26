@@ -125,13 +125,15 @@ case "$CMD" in
         STATE_DIR="${TELEGRAM_BRIDGE_STATE_DIR:-$HOME/.local/state/telegram-bridge}"
         REG="$STATE_DIR/registry/$THREAD.json"
         rc=0
+        UV="${TELEGRAM_BRIDGE_UV:-uv}"
+        command -v "$UV" >/dev/null 2>&1 || UV=uv   # pinned uv moved: use PATH
         chat="$(jq -r '.chat_id // empty' "$STATE_DIR/state.json" 2>/dev/null || true)"
         if [ -n "$chat" ] && [ -n "${TELEGRAM_BRIDGE_BOT_TOKEN:-}" ]; then
             "$BRIDGE_DIR/telegram-send.sh" "$chat" "$THREAD" "Session detached." \
                 || echo "telegram-inbox: detach message failed" >&2
             TG_API="${TELEGRAM_BRIDGE_API:-https://api.telegram.org}/bot${TELEGRAM_BRIDGE_BOT_TOKEN}/closeForumTopic" \
             TG_CHAT="$chat" TG_THREAD="$THREAD" \
-            "${TELEGRAM_BRIDGE_UV:-uv}" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" - <<'PY' \
+            "$UV" run --script --quiet "$BRIDGE_DIR/bridge_tls.py" - <<'PY' \
                 || echo "telegram-inbox: closeForumTopic failed (the router's reconcile sweep closes it later)" >&2
 import json, os, sys, urllib.request
 data = json.dumps({"chat_id": os.environ["TG_CHAT"],
