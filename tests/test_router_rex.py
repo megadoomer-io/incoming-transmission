@@ -30,7 +30,10 @@ def _load_router():
     return mod
 
 
-def _stub(mod, monkeypatch, found=BLOCK, screen=""):
+IDLE = "⏺ Done.\n\n❯ \n  ? for shortcuts"
+
+
+def _stub(mod, monkeypatch, found=BLOCK, screen=IDLE):
     calls = []
     monkeypatch.setattr(mod, "_tmux", lambda *a: calls.append(("tmux",) + a) or "")
     monkeypatch.setattr(mod.REX, "find_session", lambda reg: found)
@@ -62,6 +65,43 @@ def test_wake_nudges_rex_block(monkeypatch):
     calls = _stub(mod, monkeypatch)
     assert mod._nudge_pane(_reg(), "TELEGRAM WAKE 2200: drain", "wake") is True
     assert calls == [("text", BLOCK, "TELEGRAM WAKE 2200: drain")]
+
+
+def test_wake_never_types_into_a_dialog(monkeypatch):
+    mod = _load_router()
+    calls = _stub(mod, monkeypatch, screen=WEDGE)
+    assert mod._nudge_pane(_reg(), "TELEGRAM WAKE 2200: drain", "wake") is False
+    assert calls == []                                 # Enter would pick "1. Yes"
+
+
+def test_wake_fails_closed_when_capture_fails(monkeypatch):
+    mod = _load_router()
+    calls = _stub(mod, monkeypatch, screen="")
+    assert mod._nudge_pane(_reg(), "TELEGRAM WAKE", "wake") is False
+    assert calls == []
+
+
+def test_wake_waits_while_permission_pending(monkeypatch, tmp_path):
+    mod = _load_router()
+    calls = _stub(mod, monkeypatch)
+    sess = tmp_path / "2200"
+    sess.mkdir()
+    (sess / "perm-pending.json").write_text('{"req": "ab12"}')     # no pid: live
+    reg = _reg(inbox_path=str(sess / "inbox.jsonl"))
+    assert mod._nudge_pane(reg, "TELEGRAM WAKE", "wake") is False
+    assert calls == []
+    (sess / "perm-pending.json").unlink()
+    (sess / "perm-wait-ab12.json").write_text('{"pid": 999999999}')  # dead waiter
+    assert mod._nudge_pane(reg, "TELEGRAM WAKE", "wake") is True
+
+
+def test_typing_block_reason():
+    mod = _load_router()
+    assert mod.typing_block_reason(False, IDLE) is None
+    assert mod.typing_block_reason(True, IDLE) is not None
+    assert mod.typing_block_reason(False, None) is not None
+    assert "selection-prompt" in mod.typing_block_reason(False, WEDGE)
+    assert "ssh-passphrase" in mod.typing_block_reason(False, "Enter passphrase for key:")
 
 
 def test_wake_skips_when_session_gone(monkeypatch):
