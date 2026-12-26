@@ -752,11 +752,20 @@ def test_defer_attended_allows_bridge_auq(hook, capsys):
     assert out["permissionDecision"] == "allow"
 
 
-def test_defer_unattended_still_gates(hook, capsys, monkeypatch):
+def test_defer_spawn_still_gates(hook, capsys, monkeypatch):
     _defer(hook)
     _, _, _, sent, run = hook
     monkeypatch.setenv("TELEGRAM_BRIDGE_SPAWNED", "1")
     monkeypatch.setenv("TELEGRAM_BRIDGE_UNATTENDED_WAIT_S", "0.2")
     out = run(capsys)
     assert out["permissionDecision"] == "deny"
-    assert sent, "unattended defer should route the gated call to the phone"
+    assert sent, "a /new spawn under defer should route the gated call to the phone"
+
+
+def test_defer_worker_abstains(hook, capsys, monkeypatch):
+    # Workers run in auto mode, so abstaining leaves the call to the classifier.
+    _defer(hook)
+    _, _, _, sent, run = hook
+    monkeypatch.setenv("CLAUDE_WORKER_KEY", "w1")
+    assert run(capsys) is None
+    assert sent == []
