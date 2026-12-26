@@ -1056,6 +1056,11 @@ def _attach_one(chat_id, target):
                                     spawned=False, log=log)
     if new_tid is None:
         return None
+    reason = typing_block_reason(False, TMUX.capture(pane_id) or None)
+    if reason:
+        log("attach: bound pane {} to topic {} but didn't type /telegram-bridge: {}".format(
+            pane_id, new_tid, reason))
+        return new_tid
     TMUX.send_text(pane_id, "/telegram-bridge")
     log("attach: bound pane {} ({}) to topic {}".format(pane_id, target[2], new_tid))
     return new_tid
@@ -1184,6 +1189,45 @@ def reap_stale_windows(chat_id):
             pass
 
 
+def typing_block_reason(pending_live, tail):
+    """Why typing into this pane is unsafe right now, or None.
+
+    send_text ends with Enter, and Enter on a native dialog picks the highlighted
+    option, which for a permission prompt is "1. Yes". So never type while a
+    permission/AskUserQuestion is pending (a PermissionRequest dialog stays on
+    screen during the phone wait) or any prompt is on screen. tail None means the
+    capture failed: fail closed."""
+    if pending_live:
+        return "permission or question pending"
+    if tail is None:
+        return "pane capture failed"
+    sig = detect_wedge(tail)
+    if sig is not None:
+        return "prompt on screen ({})".format(sig)
+    return None
+
+
+def _pending_live(reg):
+    sess = Path(reg.get("inbox_path") or "").parent
+    if not reg.get("inbox_path"):
+        return False
+    paths = [sess / "perm-pending.json", sess / "auq-pending.json"]
+    paths += sorted(sess.glob("perm-wait-*.json"))
+    return any(live_pending(p) is not None for p in paths)
+
+
+def _safe_to_type(reg, backend, pane, kind):
+    try:
+        tail = backend.capture(pane) or None   # backends return "" on failure
+    except Exception:
+        tail = None
+    reason = typing_block_reason(_pending_live(reg), tail)
+    if reason:
+        log("{}: skipped topic {} (pane {}): {}".format(kind, reg.get("thread_id"), pane, reason))
+        return False
+    return True
+
+
 def _nudge_pane(reg, text, kind):
     """Best-effort: send-keys a one-line instruction into the topic's pane (the
     pid-matched session). One line (no embedded newline) so Enter submits exactly
@@ -1202,6 +1246,8 @@ def _nudge_pane(reg, text, kind):
         pane = backend.find_session(reg) if backend else None
         if not pane:
             log("{}: no matching pane for topic {} (claude_pid {})".format(kind, thread_id, cpid))
+            return False
+        if not _safe_to_type(reg, backend, pane, kind):
             return False
         backend.send_text(pane, text)
         log("{}: nudged topic {} (pane {})".format(kind, thread_id, pane))

@@ -104,7 +104,7 @@ class _FakeProc:
         self.stdout = stdout
 
 
-def _stub_attach(mod, monkeypatch, bind_result):
+def _stub_attach(mod, monkeypatch, bind_result, screen="❯ \n  ? for shortcuts"):
     """Wire up _tmux / bridge_bind.bind_pane / git so _attach_one runs without
     shelling out. Returns (sendkeys, binds) lists capturing the side effects."""
     sendkeys, binds = [], []
@@ -117,6 +117,8 @@ def _stub_attach(mod, monkeypatch, bind_result):
                 return "12345\n"
         if a[:1] == ("send-keys",):
             sendkeys.append(a)
+        if a[:1] == ("capture-pane",):
+            return screen
         return ""
 
     def fake_bind_pane(token, chat_id, pane_id, cwd, **kw):
@@ -153,3 +155,12 @@ def test_attach_one_returns_none_without_sending_keys_on_bind_failure(monkeypatc
     assert tid is None
     assert len(binds) == 1          # attempted the bind
     assert sendkeys == []           # but no half-bind: no /telegram-bridge sent
+
+
+def test_attach_one_binds_but_never_types_into_a_dialog(monkeypatch):
+    mod = _load_router()
+    dialog = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
+    sendkeys, binds = _stub_attach(mod, monkeypatch, bind_result=999, screen=dialog)
+    assert mod._attach_one(chat_id=42, target=("%7", "1", "myproj")) == 999
+    assert len(binds) == 1
+    assert sendkeys == []                              # Enter would pick "1. Yes"
