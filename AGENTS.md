@@ -29,6 +29,53 @@ The bridge is an agnostic transport (see Philosophy). The "unattended" wording i
 the prompts describes a transport constraint of case (a), not a blanket posture for
 every bridged session. When a human is talking to you, behave like normal Claude.
 
+## Permissions: what keeps a bridged session from getting stuck
+
+Nobody can answer a native Claude Code prompt from the phone, so anything that opens
+one strands the session. The README ("Claude Code wiring", "Wait policy", "Hook
+launcher") has the user-facing detail; these are the facts to keep in mind when
+changing the permission path.
+
+- **A hook's `"ask"` opens a native dialog even under `--permission-mode dontAsk`.**
+  Any PreToolUse hook can do it, not just ours (gstack's destructive-command check
+  did, on a `/end` teardown and on a `telegram-send.sh` whose text quoted a delete).
+  Spawns export `GSTACK_SESSION_KIND=spawned` so gstack warns instead. Don't make
+  the session run commands a guard flags: `/end` is one command,
+  `telegram-inbox.sh end <thread>`.
+- **One hook file, two events.** `telegram-permission-hook.py` handles PreToolUse
+  (the bridge's own gate) and, registered as `telegram-permission-request-hook.py`,
+  `PermissionRequest` (Claude Code's dialog for prompts the bridge didn't raise). The
+  filename picks the launcher's fail-closed output; the payload's `hook_event_name`
+  picks everything else. Every exit goes through `decide()` -> `render()`, which
+  emits the right shape per event (PermissionRequest has no "ask": no output leaves
+  the dialog up).
+- **PermissionRequest facts (probed on Claude Code 2.1.352).** Under dontAsk it fires
+  only for a hook's "ask", never for calls dontAsk denies on its own, so it can't widen
+  a spawn. Under default/auto it fires for every native prompt. It doesn't fire in
+  `claude -p`. The input has no asking-hook name or reason. A terminal Esc or No sends
+  the hook SIGTERM; a terminal **Yes doesn't signal it at all**, so the hook watches
+  the transcript (`TranscriptWatch`; subagent calls live in
+  `<session>/subagents/agent-<id>.jsonl`).
+- **Markers link the two events** (`SESS/perm-fallback-<key>`, `perm-approved-<key>`,
+  key = hash of tool name + canonical input). Fallback (PreToolUse handed the call to
+  the dialog) only ever makes PermissionRequest abstain. Approved (the owner just
+  approved on the phone; 10s, used once) lets a second hook's ask through without a
+  second prompt. Never write `approved` from a persisted always-allow rule: a bridge
+  rule must not override another hook's ask.
+- **The router never types into a pane showing a dialog or with an approval
+  pending** (`typing_block_reason`). Every nudge ends with Enter, and Enter on a
+  permission dialog picks "1. Yes". Route any new typing through `_nudge_pane`.
+- **Spawns fail closed.** If the hook can't run, the launcher denies every gated call
+  in a spawn or worker, including the Telegram helpers, so the session can't even say
+  so. That happened when the pinned `TELEGRAM_BRIDGE_UV` (`/opt/homebrew/bin/uv`) was
+  uninstalled; launchers now fall back to `uv` on PATH, but the router's plist still
+  pins its path. To see a hook's real error, run its Python directly from the
+  session's shell (the `!` prefix bypasses hooks):
+  `echo '<payload json>' | uv run --script --quiet ~/.telegram-bridge/telegram-permission-hook.py`.
+- **Rolling out a hook registration.** `~/.claude/settings.json` can be shared across
+  hosts and `run-if-present` only checks the file exists, so register new behavior
+  under a new filename and deploy it on every host before merging the settings change.
+
 ## Releases and CHANGELOG
 
 `CHANGELOG.md` is written by release-please
@@ -75,7 +122,9 @@ first-time setup and templating; for an incremental change:
   call without `bridge_tls.py`; both deny in a `/new` spawn or worker. The hook files start with a `#!/bin/sh` launcher that calls uv
   and always exits 0 (README "Hook launcher"); keep it when editing their headers.
   Copy each script's `.py.lock` with it, and re-run `uv lock --script <file>` after
-  changing its inline dependencies.
+  changing its inline dependencies. `telegram-permission-request-hook.py` (and its
+  `.py.lock`) is a symlink to the permission hook in the repo; deploy it as a copy
+  beside the permission hook whenever that changes (`install.sh` follows the link).
   `bridge_resolve.py`, `bridge_bind.py` and the router all `import bridge_backend`,
   and `telegram-alert.py` also imports `bridge_bind`, so copy `bridge_backend.py`
   with (or before) any of them. A missing one makes the hooks and the router fail

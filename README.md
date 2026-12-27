@@ -222,7 +222,8 @@ that every lock is current).
 
 ### Hook launcher
 
-The Claude Code hooks (`telegram-permission-hook.py`, `telegram-alert.py`,
+The Claude Code hooks (`telegram-permission-hook.py` and its
+`telegram-permission-request-hook.py` alias, `telegram-alert.py`,
 `telegram-self-register.py`, `telegram-askuserquestion-hook.py`) start with
 `#!/bin/sh`. Their first lines are a shell launcher that Python reads as a string
 literal: sh runs `uv run --script` on the same file and exits 0 whatever happens.
@@ -232,7 +233,8 @@ as "keep going". Through the launcher the hook makes no decision instead, so Cla
 falls back to its normal permission prompt. The launcher also covers uv missing from
 `PATH`. One exception: a `/new` spawn or a worker has no one at the prompt to fall
 back to, so there (`TELEGRAM_BRIDGE_SPAWNED` or `CLAUDE_WORKER_KEY` set) the permission hook denies the call
-when it can't start or hits an error, rather than letting it through. The launcher forwards SIGTERM, SIGINT and
+when it can't start or hits an error, rather than letting it through, in the shape of
+the event its filename registers for. The launcher forwards SIGTERM, SIGINT and
 SIGHUP to uv, so a hook Claude Code cancels doesn't linger, and it is a single brace
 group that sh reads in full before starting uv. uv reads the file again itself, so
 replace a hook by rename (`install.sh` does), not with an in-place `cp`. Register the hook files by path as before; nothing changes in
@@ -317,6 +319,28 @@ the skill):
    > load PreToolUse hooks from `.local` in spawned/headless sessions, so a `.local`
    > registration silently never fires. The hook self-scopes to bridge sessions (it
    > abstains in every non-bridge session), so registering it globally is safe.
+
+   Also register the same hook under its second name for `PermissionRequest`, so
+   prompts the bridge didn't raise reach your phone too (another hook returning
+   "ask", such as gstack's destructive-command check, or in an attended session
+   Claude Code's own permission checks):
+   ```json
+   { "hooks": { "PermissionRequest": [
+       { "hooks": [ { "type": "command", "timeout": 604800,
+           "command": "~/.telegram-bridge/telegram-permission-request-hook.py" } ] } ] } }
+   ```
+   Claude Code's dialog stays open at the terminal while the phone request waits;
+   whichever you answer first wins, and the phone message is edited once the
+   terminal answers. The phone request has no "Always allow" (a bridge rule can't
+   override another hook's ask), skips `ExitPlanMode` and AskUserQuestion, and
+   follows the [Wait policy](#wait-policy): an unattended session denies when
+   nobody answers, an attended one leaves the terminal dialog up. If the bridge's
+   own PreToolUse request already handed the call to that dialog, the phone isn't
+   asked twice; if you approved the call on the phone seconds earlier, the second
+   check's dialog is approved for you. Under `dontAsk` this event only fires for a
+   hook's "ask", never for calls `dontAsk` denies on its own. The separate filename
+   lets a host that hasn't deployed the new hook skip the registration (via
+   `run-if-present`); deploy it everywhere before adding the registration.
 4. **Allowlist the bridge scripts** so the drain procedure runs prompt-free (the
    session drains via fixed scripts, not ad-hoc bash). Add to `permissions.allow` in
    `~/.claude/settings.json`:

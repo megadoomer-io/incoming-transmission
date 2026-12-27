@@ -32,8 +32,13 @@
         cat "$out"
     fi
     # A spawn or worker runs with no one at the prompt to fall back to: fail closed.
-    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}${CLAUDE_WORKER_KEY:-}" ] && [ "${0##*/}" = telegram-permission-hook.py ]; then
-        printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}'
+    if [ "$rc" -ne 0 ] && [ -z "$said" ] && [ -n "${TELEGRAM_BRIDGE_SPAWNED:-}${CLAUDE_WORKER_KEY:-}" ]; then
+        case "${0##*/}" in
+            telegram-permission-hook.py)
+                printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "The bridge permission hook failed, and an unattended session has no prompt to fall back to."}}' ;;
+            telegram-permission-request-hook.py)
+                printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "deny", "message": "The bridge permission hook failed, and an unattended session has no prompt to fall back to.", "interrupt": false}}}' ;;
+        esac
     fi
     exit 0
 }
@@ -120,6 +125,7 @@
 # Stdlib only, plus truststore (via bridge_tls) for HTTPS. Runs under uv.
 
 import fnmatch
+import hashlib
 import json
 import os
 import secrets
@@ -183,23 +189,98 @@ RISKY_BASH_SUBSTRINGS = (
 APPROVE = {"y", "yes", "ok", "okay", "approve", "approved", "allow", "go", "yep", "sure"}
 DENY = {"n", "no", "deny", "denied", "reject", "stop", "nope"}
 
+PRE_TOOL_USE = "PreToolUse"
+PERMISSION_REQUEST = "PermissionRequest"
+# PermissionRequest fires when Claude Code is about to show its own dialog: another
+# hook's "ask", or (outside dontAsk) Claude Code's own checks. These two need
+# updatedInput on allow, and aren't approvals the owner expects on the phone.
+PERMISSION_REQUEST_SKIP = {"ExitPlanMode", "AskUserQuestion"}
+# Markers keyed on the exact call, linking the two events: "fallback" (the bridge's
+# own PreToolUse handed the call to Claude Code's dialog, so don't re-ask) and
+# "approved" (the owner just approved it, so a second hook's ask doesn't re-prompt).
+FALLBACK_MARKER_TTL_S = 60
+APPROVED_MARKER_TTL_S = 10
+
+# Per-invocation context for output rendering and markers, set once in main().
+_CALL = {"event": PRE_TOOL_USE, "session_dir": None, "key": None, "decided": False}
+
+
+def call_key(tool_name, tool_input):
+    canon = json.dumps(tool_input, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256("{}\0{}".format(tool_name, canon).encode()).hexdigest()[:16]
+
+
+def write_marker(kind):
+    sess, key = _CALL["session_dir"], _CALL["key"]
+    if sess is None or key is None:
+        return
+    try:
+        (sess / "perm-{}-{}".format(kind, key)).write_text(str(time.time()))
+    except OSError:
+        pass
+
+
+def take_marker(session_dir, kind, key, ttl_s):
+    """Consume the marker for this call; True if it existed and was fresh. The
+    rename makes the take atomic, so one marker is honored once."""
+    src = session_dir / "perm-{}-{}".format(kind, key)
+    taken = session_dir / "perm-{}-{}.{}".format(kind, key, os.getpid())
+    try:
+        src.rename(taken)
+    except OSError:
+        return False
+    try:
+        return (time.time() - taken.stat().st_mtime) <= ttl_s
+    except OSError:
+        return False
+    finally:
+        try:
+            taken.unlink()
+        except OSError:
+            pass
+
 
 def abstain():
     """Emit nothing, exit 0. The engine's normal flow (allow rules / dontAsk) decides."""
     sys.exit(0)
 
 
-def decide(decision, reason, additional_context=None):
+def render(event, decision, reason, additional_context=None):
+    """The hook's stdout for this event, or None for no output. PreToolUse takes
+    allow/deny/ask. PermissionRequest has no "ask": no output leaves Claude Code's
+    dialog up, and a deny carries any inbox pointer in its message."""
+    if event == PERMISSION_REQUEST:
+        if decision == "allow":
+            return {"hookSpecificOutput": {"hookEventName": PERMISSION_REQUEST,
+                                           "decision": {"behavior": "allow"}}}
+        if decision == "deny":
+            message = reason if not additional_context else "{} {}".format(reason, additional_context)
+            return {"hookSpecificOutput": {"hookEventName": PERMISSION_REQUEST,
+                                           "decision": {"behavior": "deny", "message": message,
+                                                        "interrupt": False}}}
+        return None
     out = {
         "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
+            "hookEventName": PRE_TOOL_USE,
             "permissionDecision": decision,            # "allow" | "deny" | "ask"
             "permissionDecisionReason": reason,
         }
     }
     if additional_context:
         out["hookSpecificOutput"]["additionalContext"] = additional_context
-    print(json.dumps(out))
+    return out
+
+
+def decide(decision, reason, additional_context=None):
+    event = _CALL["event"]
+    if _CALL.get("decided"):
+        sys.exit(0)                             # a signal during cleanup: answer once
+    _CALL["decided"] = True
+    if event == PRE_TOOL_USE and decision == "ask":
+        write_marker("fallback")
+    out = render(event, decision, reason, additional_context)
+    if out is not None:
+        print(json.dumps(out))
     sys.exit(0)
 
 
@@ -252,10 +333,27 @@ def send(token, chat_id, thread_id, text, reply_markup=None):
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"})
     try:
-        urllib.request.urlopen(req, timeout=20).read()
-        return True
+        with urllib.request.urlopen(req, timeout=20) as r:
+            body = json.load(r)
+        # The message id (truthy), so the request can be edited once it resolves.
+        return (body.get("result") or {}).get("message_id") or True
     except Exception:
         return False  # a failed send must not crash the hook
+
+
+def edit(token, chat_id, message_id, text):
+    """Best-effort: replace a sent message's text and drop its buttons."""
+    if not isinstance(message_id, int) or isinstance(message_id, bool):
+        return
+    req = urllib.request.Request(
+        "https://api.telegram.org/bot{}/editMessageText".format(token),
+        data=json.dumps({"chat_id": chat_id, "message_id": message_id, "text": text,
+                         "disable_web_page_preview": True}).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception:
+        pass
 
 
 def mcp_allow_patterns():
@@ -446,23 +544,32 @@ def summarize(tool_name, tool_input):
         except Exception:
             args = str(tool_input)
         return "MCP {}\nargs: {}".format(tool_name, _clip(args, 400))
-    return "{} {}".format(tool_name, fp)
+    if fp != "?":
+        return "{} {}".format(tool_name, fp)
+    # Any other tool (WebFetch, Agent, Skill, ...): show its input, never just a name.
+    try:
+        args = json.dumps(tool_input, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        args = str(tool_input)
+    return "{}\nargs: {}".format(tool_name, _clip(args, 400))
 
 
-def perm_keyboard(thread_id, req):
-    """Five-button decision keyboard. callback_data is perm:<kind>:<thread>:<req>:
-    y=approve, n=deny, a=always-allow, ym=approve+note (arm), nm=deny+redirect (arm).
-    The router translates a tap into perm-answer.json (or arms perm-pending for the
-    two +note kinds), and refuses a tap whose req is no longer the pending one."""
+def perm_keyboard(thread_id, req, always=True):
+    """Decision keyboard. callback_data is perm:<kind>:<thread>:<req>: y=approve,
+    n=deny, a=always-allow, ym=approve+note (arm), nm=deny+redirect (arm). The
+    router translates a tap into perm-answer.json (or arms perm-pending for the two
+    +note kinds), and refuses a tap whose req is no longer the pending one.
+    always=False drops "Always allow": a persisted bridge rule can't override the
+    other hook or check behind a PermissionRequest, so the button would lie."""
     def cb(kind):
         return "perm:{}:{}:{}".format(kind, thread_id, req)
-    return {"inline_keyboard": [
-        [{"text": "✅ Approve", "callback_data": cb("y")},
-         {"text": "⛔ Deny", "callback_data": cb("n")}],
-        [{"text": "✅ Always allow", "callback_data": cb("a")}],
-        [{"text": "✍️ Approve + note", "callback_data": cb("ym")},
-         {"text": "✍️ Deny + redirect", "callback_data": cb("nm")}],
-    ]}
+    rows = [[{"text": "✅ Approve", "callback_data": cb("y")},
+             {"text": "⛔ Deny", "callback_data": cb("n")}]]
+    if always:
+        rows.append([{"text": "✅ Always allow", "callback_data": cb("a")}])
+    rows.append([{"text": "✍️ Approve + note", "callback_data": cb("ym")},
+                 {"text": "✍️ Deny + redirect", "callback_data": cb("nm")}])
+    return {"inline_keyboard": rows}
 
 
 def wait_note(timeout_s, finite_deny):
@@ -522,10 +629,11 @@ def _exit_on_signal(signum, frame):
     unanswered("the bridge permission hook was interrupted")
 
 
-def hook_timeout_s(cwd=None):
-    """The `timeout` this hook is registered with (the smallest, if registered more
-    than once) in the user's settings or the project's at cwd. Claude Code's
-    default when the registration isn't found, since a timeout is always in force."""
+def hook_timeout_s(cwd=None, event=PRE_TOOL_USE):
+    """The `timeout` this hook is registered with for event (the smallest, if
+    registered more than once) in the user's settings or the project's at cwd.
+    Claude Code's default when the registration isn't found, since a timeout is
+    always in force."""
     found = []
     project = ()
     if cwd:
@@ -533,12 +641,12 @@ def hook_timeout_s(cwd=None):
                         for n in ("settings.json", "settings.local.json"))
     for sf in SETTINGS_FILES + project:
         try:
-            entries = json.loads(sf.read_text()).get("hooks", {}).get("PreToolUse", [])
+            entries = json.loads(sf.read_text()).get("hooks", {}).get(event, [])
         except Exception:
             continue
         for entry in entries if isinstance(entries, list) else []:
             for h in (entry or {}).get("hooks", []) or []:
-                if "telegram-permission-hook" in str((h or {}).get("command", "")):
+                if "telegram-permission-" in str((h or {}).get("command", "")):
                     try:
                         found.append(float(h.get("timeout", HOOK_TIMEOUT_DEFAULT_S)))
                     except (TypeError, ValueError):
@@ -547,7 +655,15 @@ def hook_timeout_s(cwd=None):
 
 
 def sweep_dead_waiters(session_dir):
-    """Remove per-request files left by waiters that were killed before cleanup."""
+    """Remove per-request files left by waiters that were killed before cleanup,
+    and call markers past any TTL (most are never consumed)."""
+    cutoff = time.time() - max(FALLBACK_MARKER_TTL_S, APPROVED_MARKER_TTL_S)
+    for mf in list(session_dir.glob("perm-fallback-*")) + list(session_dir.glob("perm-approved-*")):
+        try:
+            if mf.stat().st_mtime < cutoff:
+                mf.unlink()
+        except OSError:
+            pass
     for wf in session_dir.glob("perm-wait-*.json"):
         if live_pending(wf) is None:
             req = wf.name[len("perm-wait-"):-len(".json")]
@@ -575,14 +691,23 @@ def clamp_to_hook(timeout_s, finite_deny, limit):
 
 
 def main():
-    token = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN")
-    if not token:
-        fail_safe("bridge permission hook has no bot token")
-
+    # Read the payload first so every exit, including the no-token one, answers in
+    # the right event's shape. The entry-point name is the fallback when stdin is bad.
+    _CALL.update(event=PRE_TOOL_USE, session_dir=None, key=None, decided=False)
+    if os.path.basename(sys.argv[0]) == "telegram-permission-request-hook.py":
+        _CALL["event"] = PERMISSION_REQUEST
     try:
         payload = json.load(sys.stdin)
     except Exception:
         fail_safe("bridge permission hook couldn't read the tool call")
+    if not isinstance(payload, dict):
+        fail_safe("bridge permission hook couldn't read the tool call")
+    if payload.get("hook_event_name") in (PRE_TOOL_USE, PERMISSION_REQUEST):
+        _CALL["event"] = payload["hook_event_name"]
+
+    token = os.environ.get("TELEGRAM_BRIDGE_BOT_TOKEN")
+    if not token:
+        fail_safe("bridge permission hook has no bot token")
 
     tool_name = str(payload.get("tool_name", ""))
     tool_input = payload.get("tool_input", {}) or {}
@@ -608,8 +733,13 @@ def main():
     if not _inbox:
         abstain()
     session_dir = Path(_inbox).parent
+    _CALL["session_dir"] = session_dir
+    _CALL["key"] = call_key(tool_name, tool_input)
 
     mode = spawned_mode()
+
+    if _CALL["event"] == PERMISSION_REQUEST:
+        permission_request(token, payload, tool_name, tool_input, thread_id, session_dir, mode)
 
     # --- defer posture: keep Claude Code's own permission flow (auto mode's
     # classifier, allow/ask rules). A /new spawn falls through to risk-tiered: it
@@ -649,6 +779,149 @@ def main():
         unanswered("bridge permission hook error")
 
 
+def permission_request(token, payload, tool_name, tool_input, thread_id, session_dir, mode):
+    """Claude Code is about to show its own permission dialog (another hook asked, or
+    one of its own checks did). Answer it from the phone; the dialog stays up at the
+    terminal meanwhile, and whichever answers first wins. Probed on 2.1.352: this
+    event never fires for calls dontAsk denies on its own, so it can't widen a spawn."""
+    if tool_name in PERMISSION_REQUEST_SKIP or tool_name == BRIDGE_AUQ_TOOL:
+        abstain()
+    if mode == "defer" and not os.environ.get("TELEGRAM_BRIDGE_SPAWNED"):
+        abstain()
+    if mode == "auto-allow":
+        # Never auto-approve here: that would approve other hooks' asks and Claude
+        # Code's own protected-path checks, e.g. edits to this hook's settings.
+        if bridge_resolve.unattended():
+            decide("deny", "Bridge session in auto-allow mode: prompts raised by another "
+                           "hook or by Claude Code's own checks aren't auto-approved. "
+                           "Take another approach.")
+        abstain()
+    key = _CALL["key"]
+    if take_marker(session_dir, "fallback", key, FALLBACK_MARKER_TTL_S):
+        abstain()
+    if take_marker(session_dir, "approved", key, APPROVED_MARKER_TTL_S):
+        decide("allow", "approved by owner via Telegram moments ago")
+    try:
+        ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir)
+    except SystemExit:
+        raise
+    except Exception:
+        unanswered("bridge permission hook error")
+
+
+TRANSCRIPT_TAIL_BYTES = 1 << 20
+TRANSCRIPT_MAX_ENTRIES = 20000
+
+
+def _parse_lines(data):
+    out = []
+    for line in data.split(b"\n"):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _blocks(entry):
+    content = ((entry or {}).get("message") or {}).get("content")
+    return content if isinstance(content, list) else []
+
+
+def find_tool_use_id(entries, tool_name, tool_input, exact_only=False):
+    """Id of this call's tool_use: the newest exact input match, answered or not (a
+    fast terminal Yes may already have a result). Unless exact_only, fall back to
+    the newest unanswered call of that tool, since another hook's updatedInput can
+    change the input."""
+    answered = {b.get("tool_use_id") for e in entries for b in _blocks(e)
+                if isinstance(b, dict) and b.get("type") == "tool_result"}
+    want = call_key(tool_name, tool_input)
+    by_name = None
+    for e in reversed(entries):
+        for b in reversed(_blocks(e)):
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("name") != tool_name:
+                continue
+            if call_key(tool_name, b.get("input") or {}) == want:
+                return b.get("id")
+            if by_name is None and b.get("id") not in answered:
+                by_name = b.get("id")
+    return None if exact_only else by_name
+
+
+def tool_result_seen(entries, tool_use_id):
+    return any(isinstance(b, dict) and b.get("type") == "tool_result"
+               and b.get("tool_use_id") == tool_use_id
+               for e in entries for b in _blocks(e))
+
+
+def call_transcript(payload):
+    """(path, exact_only) for the transcript holding this call. A subagent's calls
+    live in <session>/subagents/agent-<id>.jsonl, not the main transcript; if that
+    file can't be found, only an exact match in the main one is trusted, so a
+    parallel main-thread call is never mistaken for this one."""
+    main = payload.get("transcript_path")
+    agent_id = payload.get("agent_id")
+    explicit = payload.get("agent_transcript_path")
+    if explicit:
+        return explicit, False
+    if agent_id and main:
+        sub = Path(main).with_suffix("") / "subagents" / "agent-{}.jsonl".format(agent_id)
+        if sub.exists():
+            return str(sub), False
+        return main, True
+    return main, False
+
+
+class TranscriptWatch:
+    """Notices when this call's tool_result is written, reading only new bytes
+    after the first pass over the transcript's tail."""
+
+    def __init__(self, path, tool_name, tool_input, exact_only=False):
+        self.path, self.tool_name, self.tool_input = path, tool_name, tool_input
+        self.exact_only = exact_only
+        self.offset = None
+        self.entries = []
+        self.tool_use_id = None
+
+    def _read_new(self):
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if self.offset is None or size < self.offset:
+                    start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+                    fh.seek(start)
+                    data = fh.read()
+                    if start > 0:
+                        data = data.split(b"\n", 1)[-1]    # drop the partial line
+                else:
+                    fh.seek(self.offset)
+                    data = fh.read()
+                    start = self.offset
+        except (OSError, TypeError):
+            return []
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            # No complete line yet; re-read from the same place next time.
+            self.offset = start if self.offset is not None else size - len(data)
+            return []
+        self.offset = size - (len(data) - cut - 1)
+        return _parse_lines(data[:cut])
+
+    def answered(self):
+        new = self._read_new()
+        if self.tool_use_id is None:
+            self.entries = (self.entries + new)[-TRANSCRIPT_MAX_ENTRIES:]
+            self.tool_use_id = find_tool_use_id(self.entries, self.tool_name,
+                                                self.tool_input, self.exact_only)
+            if self.tool_use_id is None:
+                return False
+            found_in = self.entries
+            self.entries = []
+            return tool_result_seen(found_in, self.tool_use_id)
+        return tool_result_seen(new, self.tool_use_id)
+
+
 def ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir):
     """Post the approval request for a gated call and wait for the decision."""
     try:
@@ -663,7 +936,7 @@ def ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir):
     reg_file = REGISTRY_DIR / "{}.json".format(thread_id)
     finite_deny = bridge_resolve.unattended()
     timeout_s = clamp_to_hook(bridge_resolve.wait_timeout(UNATTENDED_WAIT_DEFAULT_S),
-                              finite_deny, hook_timeout_s(payload.get("cwd")))
+                              finite_deny, hook_timeout_s(payload.get("cwd"), _CALL["event"]))
     req = secrets.token_hex(4)
     # One file per waiter, so the router accepts taps on any live request even
     # when a parallel one owns perm-pending.json; taps answer into a per-request
@@ -672,7 +945,7 @@ def ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir):
     req_answer_file = session_dir / "perm-answer-{}.json".format(req)
     pending = {"thread_id": thread_id, "tool": tool_name,
                "summary": summarize(tool_name, tool_input)[:160], "armed": None,
-               "req": req, "pid": os.getpid()}
+               "req": req, "pid": os.getpid(), "event": _CALL["event"]}
 
     sweep_dead_waiters(session_dir)
     # A leftover answer belongs to nobody unless another waiter is live.
@@ -695,14 +968,21 @@ def ask_owner(token, payload, tool_name, tool_input, thread_id, session_dir):
     try:
         wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
                         pending_file, (req_answer_file, answer_file), reg_file,
-                        timeout_s, finite_deny)
+                        timeout_s, finite_deny, call_transcript(payload))
     finally:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
         release_pending(pending_file, req)
         for f in (waiter_file, req_answer_file):
             try:
                 f.unlink()
             except FileNotFoundError:
                 pass
+        if pending.get("message_id") and not pending.get("answered"):
+            edit(token, chat_id, pending["message_id"],
+                 "\U0001F510 {}\n\n{}".format(pending["summary"], pending.get(
+                     "closed_note", "No longer pending (answered at the terminal, "
+                                    "cancelled, or timed out).")))
 
 
 def take_answer(answer_files, req):
@@ -725,14 +1005,29 @@ def take_answer(answer_files, req):
 
 
 def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
-                    pending_file, answer_files, reg_file, timeout_s, finite_deny):
+                    pending_file, answer_files, reg_file, timeout_s, finite_deny,
+                    transcript=(None, False)):
     req = pending["req"]
-    if not send(token, chat_id, thread_id,
-                "\U0001F510 Approval needed:\n{}\n\nTap a button, or reply (e.g. \"y also "
-                "run tests\" / \"n use --dry-run first\"). {}".format(
-                    summarize(tool_name, tool_input), wait_note(timeout_s, finite_deny)),
-                reply_markup=perm_keyboard(thread_id, req)):
+    native = _CALL["event"] == PERMISSION_REQUEST
+    # Claude Code doesn't signal this hook when its dialog is answered Yes at the
+    # terminal (Esc/No send SIGTERM), so watch the transcript for the call's result.
+    # Check once before posting: a quick Yes may already be done.
+    tw = None
+    if native and transcript[0]:
+        tw = TranscriptWatch(transcript[0], tool_name, tool_input, transcript[1])
+        if tw.answered():
+            abstain()
+    header = ("\U0001F510 Claude Code is asking for permission (a hook or its own check, "
+              "not one of the bridge's rules). Its dialog is also open at the terminal:"
+              if native else "\U0001F510 Approval needed:")
+    sent = send(token, chat_id, thread_id,
+                "{}\n{}\n\nTap a button, or reply (e.g. \"y also run tests\" / \"n use "
+                "--dry-run first\"). {}".format(
+                    header, summarize(tool_name, tool_input), wait_note(timeout_s, finite_deny)),
+                reply_markup=perm_keyboard(thread_id, req, always=not native))
+    if not sent:
         unanswered("couldn't post the approval request to Telegram")
+    pending["message_id"] = sent
 
     def finish(decision, reason, note):
         ctx = None
@@ -753,6 +1048,9 @@ def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
         gone = gone + 1 if session_gone(reg_file, watch) else 0
         if gone >= GONE_CHECKS:
             unanswered("the session stopped waiting for this approval")
+        if tw is not None and tw.answered():
+            pending["closed_note"] = "Answered at the terminal."
+            abstain()
         if live_pending(pending_file) is None:
             # A concurrent waiter finished (or died) and its record is gone or
             # stale; put ours back so typed replies and arming reach this request.
@@ -765,10 +1063,18 @@ def wait_for_answer(token, chat_id, thread_id, tool_name, tool_input, pending,
             continue
         decision = str(rec.get("decision", "")).strip().lower()
         note = rec.get("note") or ""
+        if native and decision in ("always", "always-allow", "a"):
+            decision = "allow"                  # never persist a rule from this path
+        if decision in ("allow", "approve", "y", "yes", "deny", "n", "no", "reject"):
+            pending["answered"] = True
         if decision in ("allow", "approve", "y", "yes"):
+            if not native:
+                write_marker("approved")        # another hook may still ask; don't re-prompt
             send(token, chat_id, thread_id, "✅ Approved, running.")
             finish("allow", "approved by owner via Telegram", note)
         if decision in ("always", "always-allow", "a"):
+            pending["answered"] = True
+            write_marker("approved")
             try:
                 rule = persist_always_allow(tool_name, tool_input)
             except Exception:

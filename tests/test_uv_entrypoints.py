@@ -28,8 +28,8 @@ import bridge_tls
 ROOT = Path(__file__).resolve().parent.parent
 UV_SHEBANG = "#!/usr/bin/env -S uv run --script --quiet\n"
 # Claude Code hooks start under sh so a uv failure exits 0 instead of blocking.
-HOOKS = {"telegram-permission-hook.py", "telegram-askuserquestion-hook.py",
-         "telegram-alert.py", "telegram-self-register.py"}
+HOOKS = {"telegram-permission-hook.py", "telegram-permission-request-hook.py",
+         "telegram-askuserquestion-hook.py", "telegram-alert.py", "telegram-self-register.py"}
 LAUNCHER_OPEN = '"true" ' + "'" * 3 + "\\'\n"
 LAUNCHER_CLOSE = "    exit 0\n}\n" + "'" * 3 + "\n"
 ENTRY_POINTS = sorted(
@@ -185,6 +185,10 @@ def test_spawned_permission_hook_fails_closed(shell, path, tmp_path, marker):
     if path == PERMISSION_HOOK:
         out = json.loads(r.stdout)["hookSpecificOutput"]
         assert out["hookEventName"] == "PreToolUse" and out["permissionDecision"] == "deny"
+    elif path.name == "telegram-permission-request-hook.py":
+        out = json.loads(r.stdout)["hookSpecificOutput"]
+        assert out["hookEventName"] == "PermissionRequest"
+        assert out["decision"]["behavior"] == "deny" and out["decision"]["interrupt"] is False
     else:
         assert r.stdout == ""
 

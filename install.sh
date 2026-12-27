@@ -193,6 +193,10 @@ cat <<EOF
      .local hooks in spawned sessions). Matcher "Write|Edit|NotebookEdit|Bash|mcp__.*",
      timeout 604800. Gates dangerous tool calls in every bridge session (tap-to-approve
      on your phone); see the README "Claude Code wiring" snippet and "Wait policy".
+   - PermissionRequest hook -> $PREFIX/telegram-permission-request-hook.py (same
+     file, second name), timeout 604800: answers prompts other hooks or Claude
+     Code's own checks raise. Add it only after every host sharing this
+     settings.json has run this install.
    - (optional) AskUserQuestion MCP from $PREFIX/telegram-auq-mcp.json
    - (optional) alert hooks -> $PREFIX/telegram-alert.py for Notification (matcher
      "elicitation_dialog") and Stop; see the README snippet.
