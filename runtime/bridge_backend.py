@@ -24,10 +24,17 @@ import subprocess
 
 
 def _default_tmux_bin():
-    brew = "/opt/homebrew/bin/tmux"
-    if os.access(brew, os.X_OK):
-        return brew
-    return shutil.which("tmux") or brew
+    """PATH first, then the usual install dirs: the launchd router's PATH is
+    minimal, so a Nix or Homebrew tmux isn't on it."""
+    found = shutil.which("tmux")
+    if found:
+        return found
+    for d in (os.path.join(os.path.expanduser("~"), ".nix-profile", "bin"),
+              "/opt/homebrew/bin", "/usr/local/bin"):
+        cand = os.path.join(d, "tmux")
+        if os.access(cand, os.X_OK):
+            return cand
+    return "tmux"
 
 
 TMUX_BIN = os.environ.get("TELEGRAM_BRIDGE_TMUX") or _default_tmux_bin()

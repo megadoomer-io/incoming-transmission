@@ -177,8 +177,8 @@ On Linux, `telegram-bridge start` renders a `systemd --user` unit into
   so a token exported for another host's bot can't leak into this host's unit.
 - **One bot per host.** A bot has a single `getUpdates` reader, so a second bridge
   instance needs its own bot token and its own forum group.
-- **Binaries.** The runtime looks for `tmux` and `claude` under `/opt/homebrew/bin`
-  first, then on `PATH`. A systemd unit's `PATH` is minimal, so `start` resolves both
+- **Binaries.** The runtime looks for `tmux` and `claude` on `PATH` first, then
+  under `~/.nix-profile/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. A systemd unit's `PATH` is minimal, so `start` resolves both
   from your shell's `PATH` and bakes them into the unit (`TELEGRAM_BRIDGE_TMUX` /
   `TELEGRAM_BRIDGE_CLAUDE` override). It refuses to start without `claude`, and
   without `tmux` unless the spawn backend is `rex`.

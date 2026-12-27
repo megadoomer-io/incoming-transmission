@@ -29,10 +29,15 @@
 #                             so it can't be inherited and hijack a live topic.
 set -euo pipefail
 
-# Env override, else Homebrew, else PATH (Linux).
+# Env override, else PATH, else the usual install dirs (the launchd router's PATH
+# is minimal, so a Nix or Homebrew binary isn't on it).
 default_bin() {
-    if [ -x "/opt/homebrew/bin/$1" ]; then echo "/opt/homebrew/bin/$1"
-    else command -v "$1" || echo "/opt/homebrew/bin/$1"; fi
+    local d
+    command -v "$1" && return 0
+    for d in "$HOME/.nix-profile/bin" /opt/homebrew/bin /usr/local/bin; do
+        [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }
+    done
+    echo "$1"
 }
 TMUX_BIN="${TELEGRAM_BRIDGE_TMUX:-$(default_bin tmux)}"
 # Spawn runs from the launchd router, outside tmux, so it always names the socket.
@@ -307,7 +312,7 @@ PY
 # run through it.
 CLAUDE_DIR="$(dirname "$CLAUDE_BIN")"
 UV_DIR="$(dirname "$UV_BIN")"
-FALLBACK_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+FALLBACK_PATH="$HOME/.nix-profile/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 case ":$FALLBACK_PATH:" in
     *":$CLAUDE_DIR:"*) ;;
     *) FALLBACK_PATH="$CLAUDE_DIR:$FALLBACK_PATH" ;;
