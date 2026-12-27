@@ -467,8 +467,10 @@ Posture is `spawned_mode` in `~/.telegram-bridge/permissions.json` (read live):
 - **`defer`** — an attended bridge session keeps Claude Code's own permission flow
   (auto mode's classifier, allow/ask rules): the hook abstains on everything except
   the bridge's own AskUserQuestion. An explicit hook allow would skip the classifier,
-  which is why this is not `auto-allow`. `/new` spawns, which run
-  `dontAsk`, behave as `risk-tiered`; workers run in auto mode and defer too. Opt-in.
+  which is why this is not `auto-allow`. When Claude Code does ask, an attended
+  session still gets that dialog on the phone (PermissionRequest relay). `/new`
+  spawns, which run `dontAsk`, behave as `risk-tiered`; workers run in auto mode and
+  defer too, keeping their dialogs in their own block. Opt-in.
 
 The round-trip (risk-tiered/ask): the hook posts the change preview to the topic
 with inline buttons — **✅ Approve**, **✅ Always allow**, **✍️ Approve + note**,

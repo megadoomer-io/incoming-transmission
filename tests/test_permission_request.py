@@ -93,7 +93,10 @@ def _answer(session_dir, rec, delay=0.2):
                 break
             time.sleep(0.02)
         time.sleep(delay)
-        req = json.loads(pending.read_text())["req"]
+        try:
+            req = json.loads(pending.read_text())["req"]
+        except (OSError, ValueError, KeyError):
+            return                                      # nothing was posted
         (session_dir / "perm-answer.json").write_text(json.dumps({**rec, "req": req}))
     threading.Thread(target=go, daemon=True).start()
 
@@ -402,3 +405,22 @@ def test_decide_answers_once(hook, capsys):
     with pytest.raises(SystemExit):
         mod.decide("deny", "second")
     assert capsys.readouterr().out.count("hookSpecificOutput") == 1
+
+
+# --- defer posture -----------------------------------------------------------------
+
+@pytest.mark.parametrize("who,relays", [("attended", True), ("worker", False), ("spawn", True)])
+def test_defer_relays_except_for_workers(hook, capsys, monkeypatch, who, relays):
+    (hook.tmp / "permissions.json").write_text(json.dumps({"spawned_mode": "defer"}))
+    monkeypatch.delenv("CLAUDE_WORKER_KEY", raising=False)
+    if who == "worker":
+        monkeypatch.setenv("CLAUDE_WORKER_KEY", "w1")
+    if who == "spawn":
+        monkeypatch.setenv("TELEGRAM_BRIDGE_SPAWNED", "1")
+    _answer(hook.session_dir, {"decision": "allow"})
+    out = hook.run(capsys)
+    if relays:
+        assert out == {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}
+        assert len(hook.sent) >= 1
+    else:
+        assert out is None and hook.sent == []
