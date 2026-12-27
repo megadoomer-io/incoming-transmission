@@ -49,6 +49,12 @@ def _load(modname, filename):
     return mod
 
 
+def _leftovers(session_dir):
+    """Waiter files left behind; the call markers are meant to outlive the hook."""
+    return sorted(f.name for f in session_dir.iterdir()
+                  if not f.name.startswith(("perm-fallback-", "perm-approved-")))
+
+
 # --- policy -----------------------------------------------------------------
 
 def test_attended_defaults_to_backstop_under_seven_days():
@@ -216,7 +222,7 @@ def test_attended_backstop_asks_without_timeout_message(hook, capsys, monkeypatc
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0.3")
     assert run(capsys)["permissionDecision"] == "ask"   # Claude Code's own prompt
     assert not any("timed out" in t for t in _texts(sent))
-    assert sorted(f.name for f in session_dir.iterdir()) == []
+    assert _leftovers(session_dir) == []
 
 
 def test_risky_bash_backstop_asks(hook, capsys, monkeypatch):
@@ -267,7 +273,7 @@ def test_send_failure(hook, capsys, monkeypatch, marker):
     monkeypatch.setattr(mod, "send", lambda *a, **k: False)
     out = run(capsys)
     assert out["permissionDecision"] == ("deny" if marker else "ask")
-    assert sorted(f.name for f in session_dir.iterdir()) == []
+    assert _leftovers(session_dir) == []
 
 
 @pytest.mark.parametrize("marker", [None, "CLAUDE_WORKER_KEY"])
@@ -326,7 +332,7 @@ def test_per_request_answer_file(hook, capsys, monkeypatch):
             json.dumps({"decision": "allow", "req": req}))
     threading.Thread(target=go, daemon=True).start()
     assert run(capsys)["permissionDecision"] == "allow"
-    assert sorted(f.name for f in session_dir.iterdir()) == []
+    assert _leftovers(session_dir) == []
 
 
 def test_unattended_session_gone_denies(hook, capsys, monkeypatch):
@@ -712,7 +718,7 @@ def test_signal_while_waiting_decides(hook, capsys, monkeypatch, marker):
     monkeypatch.setenv("TELEGRAM_BRIDGE_ATTENDED_WAIT_S", "0")
     monkeypatch.setattr(mod.time, "sleep", lambda s: mod._exit_on_signal(15, None))
     assert run(capsys)["permissionDecision"] == ("deny" if marker else "ask")
-    assert sorted(f.name for f in session_dir.iterdir()) == []
+    assert _leftovers(session_dir) == []
 
 
 def test_always_allow_persist_failure_allows_once(hook, capsys, monkeypatch):

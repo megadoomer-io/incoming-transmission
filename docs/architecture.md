@@ -105,6 +105,14 @@ even a broad `Bash(*)` allow. Decisions ride a `perm-pending.json` /
 answer file); the owner's free-text note/redirect is delivered to the session via the
 trusted inbox.
 
+The same file, registered as `telegram-permission-request-hook.py` for the
+`PermissionRequest` event, covers prompts the bridge didn't raise: when another hook
+returns "ask" (or, outside `dontAsk`, Claude Code's own checks fire), Claude Code
+opens its dialog and calls this hook, which posts the same approval (minus "Always
+allow") over the same side channel. The terminal dialog stays open; the first answer
+wins. The hook watches the transcript for the call's result to notice a terminal
+answer, since Claude Code doesn't signal the hook when its dialog is approved.
+
 > The default is `spawned_mode: "risk-tiered"`; `auto-allow` (fully autonomous, no
 > round-trip) and `defer` (attended sessions keep Claude Code's own permission flow;
 > `/new` spawns stay risk-tiered) are opt-in. The gate is bridge-membership, not how the session started.

@@ -499,6 +499,17 @@ A hook `deny` overrides even a broad `Bash(*)` allow, which is how risky Bash is
 gated despite a global Bash allowlist. (NOTE: the gate is bridge-MEMBERSHIP, not
 `TELEGRAM_BRIDGE_SPAWNED`; that env var only marks the launch path.)
 
+### Prompts the bridge didn't raise (PermissionRequest)
+
+The same hook file, registered a second time as `telegram-permission-request-hook.py`
+for `PermissionRequest`, answers Claude Code's own dialog from the phone when
+something other than the bridge asked: another hook's "ask" (gstack's
+destructive-command check), or in an attended session Claude Code's own checks. The
+dialog stays open at the terminal; whichever is answered first wins, and the phone
+message is edited when the terminal answers. No "Always allow" (typing "always" gets a
+re-prompt). An unattended session denies when nobody answers; an attended one leaves
+the dialog up. See the README "Claude Code wiring" step 3.
+
 ## Known Limitations
 
 - **Idle-only processing**: the router's drain nudge (push and backstop) is consumed

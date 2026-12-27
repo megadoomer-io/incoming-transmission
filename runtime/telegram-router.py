@@ -2506,6 +2506,16 @@ def handle_message(msg, state):
         bits = text.split(maxsplit=1)
         head = bits[0].strip().lower()
         rest = bits[1].strip() if len(bits) > 1 else ""
+        if head in PERM_ALWAYS and pend.get("event") == "PermissionRequest":
+            # Another hook or Claude Code's own check asked; a bridge rule can't
+            # override it, so there's nothing to "always" allow. The hook would
+            # treat it as allow-once; ask instead so the owner knows.
+            send_message(chat_id,
+                         "🤔 \"Always\" isn't available for this one: another hook or "
+                         "Claude Code's own check asked, and a bridge rule can't override "
+                         "it. Reply y or n.",
+                         thread_id=thread_id, reply_to=message_id)
+            return
         if head in PERM_ALWAYS:
             write_perm_answer(session_dir, "always", req=preq)
             react_eyes(chat_id, message_id)
