@@ -88,7 +88,8 @@
 #                              decides itself. (The old fully-autonomous posture.)
 #   "defer"                 -- abstain on everything except the bridge's own
 #                              AskUserQuestion, so Claude Code's permission mode
-#                              decides. An explicit allow would skip auto mode's
+#                              decides; when it decides to ask, an attended session
+#                              still gets that dialog on the phone (PermissionRequest). An explicit allow would skip auto mode's
 #                              classifier. /new spawns (dontAsk) behave as
 #                              risk-tiered; attended sessions and workers defer.
 #
@@ -786,7 +787,10 @@ def permission_request(token, payload, tool_name, tool_input, thread_id, session
     event never fires for calls dontAsk denies on its own, so it can't widen a spawn."""
     if tool_name in PERMISSION_REQUEST_SKIP or tool_name == BRIDGE_AUQ_TOOL:
         abstain()
-    if mode == "defer" and not os.environ.get("TELEGRAM_BRIDGE_SPAWNED"):
+    # defer leaves the decision to Claude Code, and this only relays the question it
+    # chose to ask. A worker's dialog stays in its own block for the owner there.
+    if (mode == "defer" and os.environ.get("CLAUDE_WORKER_KEY")
+            and not os.environ.get("TELEGRAM_BRIDGE_SPAWNED")):
         abstain()
     if mode == "auto-allow":
         # Never auto-approve here: that would approve other hooks' asks and Claude

@@ -49,6 +49,10 @@ changing the permission path.
   picks everything else. Every exit goes through `decide()` -> `render()`, which
   emits the right shape per event (PermissionRequest has no "ask": no output leaves
   the dialog up).
+- **Postures and the relay.** Under `defer` the PreToolUse path abstains, but an
+  attended session still relays Claude Code's own dialogs; workers
+  (`CLAUDE_WORKER_KEY`) keep theirs in their own block. `auto-allow` never approves a
+  PermissionRequest (it would approve other hooks' asks and protected-path checks).
 - **PermissionRequest facts (probed on Claude Code 2.1.352).** Under dontAsk it fires
   only for a hook's "ask", never for calls dontAsk denies on its own, so it can't widen
   a spawn. Under default/auto it fires for every native prompt. It doesn't fire in

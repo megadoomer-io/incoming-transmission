@@ -114,8 +114,8 @@ wins. The hook watches the transcript for the call's result to notice a terminal
 answer, since Claude Code doesn't signal the hook when its dialog is approved.
 
 > The default is `spawned_mode: "risk-tiered"`; `auto-allow` (fully autonomous, no
-> round-trip) and `defer` (attended sessions keep Claude Code's own permission flow;
-> `/new` spawns stay risk-tiered) are opt-in. The gate is bridge-membership, not how the session started.
+> round-trip) and `defer` (attended sessions keep Claude Code's own permission flow,
+> with its dialogs relayed to the phone; `/new` spawns stay risk-tiered) are opt-in. The gate is bridge-membership, not how the session started.
 
 ## Regenerating the diagrams
 
