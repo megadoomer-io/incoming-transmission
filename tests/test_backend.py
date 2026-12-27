@@ -277,13 +277,19 @@ def test_rex_exec_disables_autostart(monkeypatch):
     assert seen == [["rex", "--autostart=false", "send-key", "-b", BLOCK, "enter"]]
 
 
-def test_default_tmux_prefers_homebrew(monkeypatch):
+def test_default_tmux_prefers_path(monkeypatch):
     monkeypatch.setattr(bridge_backend.os, "access", lambda p, m: p == "/opt/homebrew/bin/tmux")
     monkeypatch.setattr(bridge_backend.shutil, "which", lambda n: "/usr/bin/tmux")
-    assert bridge_backend._default_tmux_bin() == "/opt/homebrew/bin/tmux"
-
-
-def test_default_tmux_falls_back_to_path(monkeypatch):
-    monkeypatch.setattr(bridge_backend.os, "access", lambda p, m: False)
-    monkeypatch.setattr(bridge_backend.shutil, "which", lambda n: "/usr/bin/tmux")
     assert bridge_backend._default_tmux_bin() == "/usr/bin/tmux"
+
+
+def test_default_tmux_falls_back_to_install_dirs(monkeypatch, tmp_path):
+    monkeypatch.setattr(bridge_backend.shutil, "which", lambda n: None)
+    monkeypatch.setattr(bridge_backend.os.path, "expanduser", lambda p: str(tmp_path))
+    nix = str(tmp_path / ".nix-profile" / "bin" / "tmux")
+    monkeypatch.setattr(bridge_backend.os, "access", lambda p, m: p in (nix, "/opt/homebrew/bin/tmux"))
+    assert bridge_backend._default_tmux_bin() == nix
+    monkeypatch.setattr(bridge_backend.os, "access", lambda p, m: p == "/opt/homebrew/bin/tmux")
+    assert bridge_backend._default_tmux_bin() == "/opt/homebrew/bin/tmux"
+    monkeypatch.setattr(bridge_backend.os, "access", lambda p, m: False)
+    assert bridge_backend._default_tmux_bin() == "tmux"

@@ -20,11 +20,11 @@ PREFIX="${INCOMING_TRANSMISSION_PREFIX:-$HOME/.telegram-bridge}"
 BIN_DIR="${INCOMING_TRANSMISSION_BIN:-$HOME/.local/bin}"
 STATE_DIR="${INCOMING_TRANSMISSION_STATE:-$HOME/.local/state/telegram-bridge}"
 OS="$(uname -s)"
-if [ "$OS" = "Linux" ]; then
-    UV_FALLBACK="$HOME/.local/bin/uv"
-else
-    UV_FALLBACK=/opt/homebrew/bin/uv
-fi
+# uv on PATH, else the first of the usual install dirs that has it.
+UV_FALLBACK="$HOME/.local/bin/uv"
+for d in "$HOME/.nix-profile/bin" /opt/homebrew/bin "$HOME/.local/bin" "$HOME/.cargo/bin"; do
+    if [ -x "$d/uv" ]; then UV_FALLBACK="$d/uv"; break; fi
+done
 UV_BIN="${INCOMING_TRANSMISSION_UV:-$(command -v uv || echo "$UV_FALLBACK")}"
 if [ ! -x "$UV_BIN" ]; then
     echo "WARNING: uv not found at $UV_BIN. The router, hooks and helpers all run" >&2
