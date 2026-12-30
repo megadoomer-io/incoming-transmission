@@ -1,5 +1,37 @@
 # Changelog
 
+## [1.2.0](https://github.com/megadoomer-io/incoming-transmission/compare/v1.1.1...v1.2.0) (2026-12-30)
+
+
+### Features
+
+* **alerts:** phone alerts for blocked and done sessions, with a failure spool ([#62](https://github.com/megadoomer-io/incoming-transmission/issues/62)) ([f4c068b](https://github.com/megadoomer-io/incoming-transmission/commit/f4c068babd128a6495c041dffac5fac8a07646c5))
+* **install:** systemd --user service layer for Linux ([#64](https://github.com/megadoomer-io/incoming-transmission/issues/64)) ([af46359](https://github.com/megadoomer-io/incoming-transmission/commit/af463592a646e166e6ac2dc689c4748fa49c007d))
+* **launchd:** move the router's label to io.megadoomer.telegram-bridge (migrates on restart) ([#77](https://github.com/megadoomer-io/incoming-transmission/issues/77)) ([5daac75](https://github.com/megadoomer-io/incoming-transmission/commit/5daac75ca0e3822b34d337f074612c1e2e4d967d))
+* **permissions:** answer Claude Code's own permission dialogs from the phone ([#73](https://github.com/megadoomer-io/incoming-transmission/issues/73)) ([a29daad](https://github.com/megadoomer-io/incoming-transmission/commit/a29daad69a11d46bcf4962632c33fa7d03aa1b0f))
+* **rex:** drive Rex blocks as a bridge session backend ([#61](https://github.com/megadoomer-io/incoming-transmission/issues/61)) ([fbd1da5](https://github.com/megadoomer-io/incoming-transmission/commit/fbd1da5b78a254af1718637b8bb8bb773713bc1f))
+* **runtime:** add a defer permission posture for attended bridge sessions ([#71](https://github.com/megadoomer-io/incoming-transmission/issues/71)) ([39c43ad](https://github.com/megadoomer-io/incoming-transmission/commit/39c43adcdda5a39966031741a2ca5180747775e0))
+* **tmux:** add TELEGRAM_BRIDGE_TMUX_SOCKET to run on a non-default tmux server ([#55](https://github.com/megadoomer-io/incoming-transmission/issues/55)) ([293d2c0](https://github.com/megadoomer-io/incoming-transmission/commit/293d2c05b3edef5d7235f1c95f72f2f8f6bd8dd9))
+
+
+### Bug Fixes
+
+* **alert:** one alert per event, no message content, skip nested claude ([#63](https://github.com/megadoomer-io/incoming-transmission/issues/63)) ([1326a28](https://github.com/megadoomer-io/incoming-transmission/commit/1326a2859891edecd4d07ace3807a235f5fea087))
+* **context:** ignore an empty model_windows key ([#53](https://github.com/megadoomer-io/incoming-transmission/issues/53)) ([8eedbc0](https://github.com/megadoomer-io/incoming-transmission/commit/8eedbc0e9b47093de7ff796a898af418a43ce9cf))
+* **context:** size fable-5 as a 1m window and add model_windows override ([#39](https://github.com/megadoomer-io/incoming-transmission/issues/39)) ([fd9cd84](https://github.com/megadoomer-io/incoming-transmission/commit/fd9cd847f0e97f6d010594559cef65b4b78d358b))
+* **inbox:** reset read.offset when it runs past a recreated inbox ([#54](https://github.com/megadoomer-io/incoming-transmission/issues/54)) ([96cfc52](https://github.com/megadoomer-io/incoming-transmission/commit/96cfc5276bb33ea0d9dd7f9dabe063bc4b09e4ba))
+* **permissions:** relay Claude Code's dialogs to the phone under defer ([#75](https://github.com/megadoomer-io/incoming-transmission/issues/75)) ([fca8814](https://github.com/megadoomer-io/incoming-transmission/commit/fca8814978c654ae5fbd19e3c41a808906909d73))
+* **poll:** ack drains before long work; add troubleshooting and deploy docs ([#57](https://github.com/megadoomer-io/incoming-transmission/issues/57)) ([917d075](https://github.com/megadoomer-io/incoming-transmission/commit/917d0752be6e22a4ec56aeedc58c626586c84a8d))
+* **resolve:** resolve the Telegram topic of a session in a Rex block ([#59](https://github.com/megadoomer-io/incoming-transmission/issues/59)) ([1fba11e](https://github.com/megadoomer-io/incoming-transmission/commit/1fba11e9da468659891c89c8ae8bb66c384eb71a))
+* **router:** never type into a pane showing a dialog or waiting on an approval ([#69](https://github.com/megadoomer-io/incoming-transmission/issues/69)) ([9c3ad58](https://github.com/megadoomer-io/incoming-transmission/commit/9c3ad58bf25a34f53a5e43adfb9d11533ab54d66))
+* **runtime:** allow bridge AskUserQuestion under dontAsk and run /end as one command ([#68](https://github.com/megadoomer-io/incoming-transmission/issues/68)) ([c9cf900](https://github.com/megadoomer-io/incoming-transmission/commit/c9cf9003f01d5153e8513d42fc3f23f441aa21cb))
+* **runtime:** fall back to uv on PATH when the pinned uv moves; stop re-closing dead topics ([#70](https://github.com/megadoomer-io/incoming-transmission/issues/70)) ([e95b226](https://github.com/megadoomer-io/incoming-transmission/commit/e95b226013512046e486c039d71c8c843ff3f646))
+* **runtime:** let Rex workers defer to auto mode under the defer posture ([#72](https://github.com/megadoomer-io/incoming-transmission/issues/72)) ([4e6b6c9](https://github.com/megadoomer-io/incoming-transmission/commit/4e6b6c94493f828c01411bdc33f6a8bea4b0234e))
+* **runtime:** look for tmux, claude and uv on PATH before Homebrew ([#74](https://github.com/megadoomer-io/incoming-transmission/issues/74)) ([3615e02](https://github.com/megadoomer-io/incoming-transmission/commit/3615e023f855f3aa19007b6d396f47047d4a81b0))
+* **runtime:** run bridge Python through uv and trust the OS certificate store ([#65](https://github.com/megadoomer-io/incoming-transmission/issues/65)) ([ff77545](https://github.com/megadoomer-io/incoming-transmission/commit/ff7754591e79b53219dd9e5cf7cc32f5a01c292c))
+* **runtime:** wait for phone answers without a deadline in attended sessions ([#66](https://github.com/megadoomer-io/incoming-transmission/issues/66)) ([1a6867f](https://github.com/megadoomer-io/incoming-transmission/commit/1a6867f20f192a4ded56eead650864362e6e3cf1))
+* **spawn:** mark spawns as gstack spawned sessions so guard asks don't wedge ([#67](https://github.com/megadoomer-io/incoming-transmission/issues/67)) ([5dcb356](https://github.com/megadoomer-io/incoming-transmission/commit/5dcb356b27a4590d765a89c59c855bcd04c6e59e))
+
 ## [1.1.1](https://github.com/megadoomer-io/incoming-transmission/compare/v1.1.0...v1.1.1) (2026-10-22)
 
 
