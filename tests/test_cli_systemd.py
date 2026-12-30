@@ -180,7 +180,7 @@ def test_alert_hook_reads_linux_env_file(env):
     spec.loader.exec_module(mod)
     _os(env, "Linux")
     assert _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN).returncode == 0
-    no_plist = str(env["home"] / "Library" / "LaunchAgents" / "com.telegram.bridge.plist")
+    no_plist = str(env["home"] / "Library" / "LaunchAgents" / "io.megadoomer.telegram-bridge.plist")
     ef = str(env["home"] / ".telegram-bridge" / "bridge.env")
     assert mod.read_host_token(no_plist, ef) == TOKEN
 
@@ -190,7 +190,7 @@ def test_darwin_still_uses_launchctl(env):
     r = _run(env, "status")
     assert r.returncode == 0, r.stderr
     assert "Status: stopped" in r.stdout
-    assert _calls(env) == ["launchctl list com.telegram.bridge"]
+    assert _calls(env) == ["launchctl list io.megadoomer.telegram-bridge", "launchctl list com.telegram.bridge"]
 
 
 def test_linux_start_after_manual_stop_reenables(env):
@@ -295,14 +295,14 @@ def test_linux_start_refuses_without_uv(env):
 
 def test_darwin_start_renders_uv_into_plist(env):
     _os(env, "Darwin")
-    (env["home"] / ".telegram-bridge" / "com.telegram.bridge.plist").write_text(
-        (ROOT / "runtime" / "com.telegram.bridge.plist").read_text())
+    (env["home"] / ".telegram-bridge" / "io.megadoomer.telegram-bridge.plist").write_text(
+        (ROOT / "runtime" / "io.megadoomer.telegram-bridge.plist").read_text())
     (env["home"] / "Library" / "LaunchAgents").mkdir(parents=True)
     _fake(env["bin"], "launchctl", '[ "$1" = list ] && exit 1\nexit 0\n')
     uv = _exe(env, "uv")
     r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=uv)
     assert r.returncode == 0, r.stderr
-    plist = (env["home"] / "Library" / "LaunchAgents" / "com.telegram.bridge.plist").read_text()
+    plist = (env["home"] / "Library" / "LaunchAgents" / "io.megadoomer.telegram-bridge.plist").read_text()
     args = "<string>{}</string>\n\t\t<string>run</string>\n\t\t<string>--script</string>".format(uv)
     assert args in plist
     assert "<key>TELEGRAM_BRIDGE_UV</key>\n\t\t<string>{}</string>".format(uv) in plist
@@ -332,3 +332,115 @@ def test_start_resolves_asdf_shim_to_real_uv(env):
              PATH="{}:{}".format(shims, env["env"]["PATH"]))
     assert r.returncode == 0, r.stderr
     assert "ExecStart={} run --script".format(real) in _unit_dest(env).read_text()
+
+
+def _darwin_start_env(env, legacy_loaded, new_loaded=False, legacy_stuck=False):
+    """Darwin with a fake launchctl. Flag files say which labels are loaded;
+    bootout unloads a label unless legacy_stuck; bootstrap loads the new one."""
+    _os(env, "Darwin")
+    (env["home"] / ".telegram-bridge" / "io.megadoomer.telegram-bridge.plist").write_text(
+        (ROOT / "runtime" / "io.megadoomer.telegram-bridge.plist").read_text())
+    agents = env["home"] / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    (agents / "com.telegram.bridge.plist").write_text("legacy")
+    flag, new = env["tmp"] / "legacy-loaded", env["tmp"] / "new-loaded"
+    if legacy_loaded:
+        flag.write_text("")
+    if new_loaded:
+        new.write_text("")
+    unload = ":" if legacy_stuck else 'rm -f "{}"'.format(flag)
+    _fake(env["bin"], "launchctl",
+          'echo "launchctl $*" >> "{c}"\n'
+          'case "$*" in\n'
+          '  "list com.telegram.bridge") [ -f "{f}" ] ;;\n'
+          '  "list io.megadoomer.telegram-bridge") [ -f "{n}" ] ;;\n'
+          '  "list "*) exit 1 ;;\n'
+          '  "bootout "*/com.telegram.bridge) {u} ;;\n'
+          '  "bootout "*/io.megadoomer.telegram-bridge) rm -f "{n}" ;;\n'
+          '  "bootstrap "*) touch "{n}" ;;\n'
+          'esac\n'.format(c=env["calls"], f=flag, n=new, u=unload))
+    _fake(env["bin"], "sleep", "exit 0\n")
+    return agents
+
+
+def test_darwin_start_boots_out_legacy_label_first(env):
+    agents = _darwin_start_env(env, legacy_loaded=True)
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=_exe(env, "uv"))
+    assert r.returncode == 0, r.stderr
+    calls = _calls(env)
+    bootout = next(i for i, c in enumerate(calls) if c.startswith("launchctl bootout") and c.endswith("/com.telegram.bridge"))
+    bootstrap = next(i for i, c in enumerate(calls) if c.startswith("launchctl bootstrap"))
+    assert bootout < bootstrap
+    assert not (agents / "com.telegram.bridge.plist").exists()
+    assert (agents / "io.megadoomer.telegram-bridge.plist").exists()
+
+
+def test_darwin_start_without_legacy_label(env):
+    agents = _darwin_start_env(env, legacy_loaded=False)
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=_exe(env, "uv"))
+    assert r.returncode == 0, r.stderr
+    assert not any(c.startswith("launchctl bootout") for c in _calls(env))
+    assert not (agents / "com.telegram.bridge.plist").exists()
+
+
+def test_alert_hook_reads_token_from_legacy_plist(env, tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "telegram_alert_legacy_ut", ROOT / "runtime" / "telegram-alert.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    import plistlib
+    legacy = tmp_path / "legacy.plist"
+    legacy.write_bytes(plistlib.dumps({"EnvironmentVariables": {mod.TOKEN_KEY: TOKEN}}))
+    mod.PLIST, mod.LEGACY_PLIST = str(tmp_path / "missing.plist"), str(legacy)
+    assert mod.read_host_token(env_file=str(tmp_path / "none.env")) == TOKEN
+
+
+def test_darwin_start_fails_closed_when_legacy_wont_unload(env):
+    agents = _darwin_start_env(env, legacy_loaded=True, legacy_stuck=True)
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=_exe(env, "uv"))
+    assert r.returncode != 0
+    assert "still loaded" in r.stderr
+    assert not any(c.startswith("launchctl bootstrap") for c in _calls(env))
+    assert not (agents / "io.megadoomer.telegram-bridge.plist").exists()
+    assert (agents / "com.telegram.bridge.plist").exists()
+
+
+def test_darwin_start_with_both_loaded_stops_legacy(env):
+    agents = _darwin_start_env(env, legacy_loaded=True, new_loaded=True)
+    r = _run(env, "start", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN)
+    assert r.returncode == 0, r.stderr
+    assert "already running" in r.stdout
+    assert any(c.endswith("bootout gui/{}/com.telegram.bridge".format(os.getuid())) for c in _calls(env))
+    assert not (agents / "com.telegram.bridge.plist").exists()
+
+
+def test_darwin_stop_legacy_only(env):
+    agents = _darwin_start_env(env, legacy_loaded=True)
+    r = _run(env, "stop")
+    assert r.returncode == 0, r.stderr
+    assert "telegram-bridge stopped" in r.stdout
+    assert not (agents / "com.telegram.bridge.plist").exists()
+
+
+def test_darwin_restart_legacy_only_moves_label(env):
+    agents = _darwin_start_env(env, legacy_loaded=True)
+    r = _run(env, "restart", TELEGRAM_BRIDGE_BOT_TOKEN=TOKEN, TELEGRAM_BRIDGE_UV=_exe(env, "uv"))
+    assert r.returncode == 0, r.stderr
+    assert (agents / "io.megadoomer.telegram-bridge.plist").exists()
+    assert not (agents / "com.telegram.bridge.plist").exists()
+
+
+def test_darwin_failed_restart_keeps_only_legacy_plist(env):
+    agents = _darwin_start_env(env, legacy_loaded=True)
+    r = _run(env, "restart", TELEGRAM_BRIDGE_UV=_exe(env, "uv"))  # no token: start refuses
+    assert r.returncode != 0
+    assert (agents / "com.telegram.bridge.plist").exists()
+    assert not (agents / "io.megadoomer.telegram-bridge.plist").exists()
+
+
+def test_darwin_status_reports_legacy_label(env):
+    _darwin_start_env(env, legacy_loaded=True)
+    r = _run(env, "status")
+    assert r.returncode == 0, r.stderr
+    assert "Status: running" in r.stdout
+    assert "Label: com.telegram.bridge (legacy" in r.stdout

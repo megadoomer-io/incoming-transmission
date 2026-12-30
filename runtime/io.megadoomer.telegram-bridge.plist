@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.telegram.bridge</string>
+	<string>io.megadoomer.telegram-bridge</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>__UV__</string>

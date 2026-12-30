@@ -154,6 +154,10 @@ edit your Claude Code settings — it prints the exact next steps. Then follow t
 printed checklist (bot token, username, `telegram-bridge start`, bootstrap message,
 Claude Code wiring).
 
+On macOS the router's launchd label is `io.megadoomer.telegram-bridge`. An install
+that still runs it as `com.telegram.bridge` keeps working; after re-running
+`install.sh`, `telegram-bridge restart` stops the old label and starts the new one.
+
 ### Linux (systemd --user)
 
 On Linux, `telegram-bridge start` renders a `systemd --user` unit into

@@ -58,7 +58,7 @@ for f in "$REPO_DIR"/runtime/*; do
     case "$base" in
         *.template|*.example|*.example.txt|*.example.json) continue ;;
         permissions.json) continue ;;   # spawned-session posture; seeded below, never clobbered
-        com.telegram.bridge.plist) [ "$OS" = "Linux" ] && continue ;;
+        io.megadoomer.telegram-bridge.plist) [ "$OS" = "Linux" ] && continue ;;
         telegram-bridge.service) [ "$OS" = "Linux" ] || continue ;;
     esac
     case "$base" in
