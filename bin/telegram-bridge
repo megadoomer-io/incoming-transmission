@@ -6,7 +6,9 @@
 # is never committed.
 set -euo pipefail
 
-PLIST_NAME="com.telegram.bridge"
+PLIST_NAME="io.megadoomer.telegram-bridge"
+# Label before the rename; start, stop and status handle it.
+LEGACY_PLIST_NAME="com.telegram.bridge"
 PLIST_SOURCE="$HOME/.telegram-bridge/$PLIST_NAME.plist"
 PLIST_DEST="$HOME/Library/LaunchAgents/$PLIST_NAME.plist"
 STATE_DIR="$HOME/.local/state/telegram-bridge"
@@ -115,6 +117,8 @@ require_owner_lock() {
 
 cmd_start() {
     if launchctl list "$PLIST_NAME" &>/dev/null; then
+        unload_legacy || return 1
+        remove_legacy_plists
         echo "telegram-bridge is already running"
         return 0
     fi
@@ -139,6 +143,10 @@ cmd_start() {
     require_owner_lock || return 1
     seed_state
 
+    # Two routers would both poll getUpdates, so the legacy one must be gone
+    # before the new plist exists; a failure here leaves nothing for login to load.
+    unload_legacy || return 1
+
     sed -e "s|__HOME__|$HOME|g" \
         -e "s|__STATE_DIR__|$STATE_DIR|g" \
         -e "s|__TOKEN__|$token|g" \
@@ -156,22 +164,59 @@ cmd_start() {
     # chmod 600 is the accepted minimum until then.
     chmod 600 "$PLIST_DEST"
 
+    remove_legacy_plists
     launchctl bootstrap "gui/$(id -u)" "$PLIST_DEST"
     echo "telegram-bridge started"
 }
 
-cmd_stop() {
-    if ! launchctl list "$PLIST_NAME" &>/dev/null; then
-        echo "telegram-bridge is not running"
-        return 0
+# Boot out the router under its legacy label. Fails if it won't unload, so a
+# start never leaves two routers running.
+unload_legacy() {
+    if launchctl list "$LEGACY_PLIST_NAME" &>/dev/null; then
+        launchctl bootout "gui/$(id -u)/$LEGACY_PLIST_NAME" || true
+        for _ in $(seq 1 20); do
+            launchctl list "$LEGACY_PLIST_NAME" &>/dev/null || break
+            sleep 0.5
+        done
+        if launchctl list "$LEGACY_PLIST_NAME" &>/dev/null; then
+            echo "Error: $LEGACY_PLIST_NAME still loaded after bootout" >&2
+            return 1
+        fi
     fi
-    launchctl bootout "gui/$(id -u)/$PLIST_NAME"
+}
+
+# The legacy plist holds the token the alert hook falls back to, so it goes only
+# once the new plist is rendered (start) or the user asked to stop for good.
+remove_legacy_plists() {
+    rm -f "$HOME/Library/LaunchAgents/$LEGACY_PLIST_NAME.plist" "$HOME/.telegram-bridge/$LEGACY_PLIST_NAME.plist"
+}
+
+# stop_routers [keep]: boot out both labels and remove the new plist; without
+# "keep", remove the legacy plist too. At most one plist is left, so login can't
+# load two routers.
+# Returns non-zero if the legacy router wouldn't unload, after stopping the new one.
+stop_routers() {
+    local rc=0 stopped=""
+    if launchctl list "$LEGACY_PLIST_NAME" &>/dev/null; then
+        if unload_legacy; then stopped=1; else rc=1; fi
+    fi
+    [ "${1:-}" = keep ] || remove_legacy_plists
+    if launchctl list "$PLIST_NAME" &>/dev/null; then
+        launchctl bootout "gui/$(id -u)/$PLIST_NAME"
+        stopped=1
+    fi
     rm -f "$PLIST_DEST"
-    echo "telegram-bridge stopped"
+    if [ -n "$stopped" ]; then echo "telegram-bridge stopped"; else echo "telegram-bridge is not running"; fi
+    return $rc
+}
+
+cmd_stop() {
+    stop_routers
 }
 
 cmd_restart() {
-    cmd_stop || true
+    # Keep the legacy plist: if the start below fails, the alert hook can still read its token.
+    stop_routers keep || true
     # `launchctl bootout` is asynchronous: the service can linger in the list for
     # a moment after stop returns. Poll until it is fully gone, otherwise
     # cmd_start sees "already running" and silently bails, leaving the daemon down.
@@ -183,10 +228,19 @@ cmd_restart() {
 }
 
 cmd_status() {
-    if launchctl list "$PLIST_NAME" &>/dev/null; then
+    local label
+    for label in "$PLIST_NAME" "$LEGACY_PLIST_NAME"; do
+        launchctl list "$label" &>/dev/null && break
+        label=""
+    done
+    if [ -n "$label" ]; then
         local pid
-        pid="$(launchctl list "$PLIST_NAME" | awk '/"PID"/ {gsub(/[^0-9]/,"",$NF); print $NF}')"
+        pid="$(launchctl list "$label" | awk '/"PID"/ {gsub(/[^0-9]/,"",$NF); print $NF}')"
         echo "Status: running (PID: ${pid:--})"
+        [ "$label" = "$LEGACY_PLIST_NAME" ] && echo "Label: $label (legacy; telegram-bridge restart moves it to $PLIST_NAME)"
+        if [ "$label" = "$PLIST_NAME" ] && launchctl list "$LEGACY_PLIST_NAME" &>/dev/null; then
+            echo "Warning: a router is also loaded as $LEGACY_PLIST_NAME; telegram-bridge restart stops it"
+        fi
     else
         echo "Status: stopped"
     fi

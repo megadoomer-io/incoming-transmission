@@ -108,7 +108,10 @@ STATE_DIR = os.environ.get(
 SPOOL = os.path.join(STATE_DIR, "alert-spool.jsonl")
 DEBOUNCE_DIR = os.path.join(STATE_DIR, "alerts")
 PLIST = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents",
-                     "com.telegram.bridge.plist")
+                     "io.megadoomer.telegram-bridge.plist")
+# The plist under the router's legacy label, read until `telegram-bridge restart` renames it.
+LEGACY_PLIST = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents",
+                            "com.telegram.bridge.plist")
 ENV_FILE = os.path.join(os.path.expanduser("~"), ".telegram-bridge", "bridge.env")
 TOKEN_KEY = "TELEGRAM_BRIDGE_BOT_TOKEN"
 
@@ -130,15 +133,16 @@ TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024
 def read_host_token(plist_path=None, env_file=None):
     """The router's bot token: from its rendered launchd plist, else from an env
     file with a TELEGRAM_BRIDGE_BOT_TOKEN= line. "" when neither has one."""
-    plist_path = PLIST if plist_path is None else plist_path
+    plist_paths = [PLIST, LEGACY_PLIST] if plist_path is None else [plist_path]
     env_file = ENV_FILE if env_file is None else env_file
-    try:
-        with open(plist_path, "rb") as fh:
-            tok = plistlib.load(fh).get("EnvironmentVariables", {}).get(TOKEN_KEY, "")
-        if tok and not tok.startswith("__"):
-            return tok
-    except (OSError, ValueError, plistlib.InvalidFileException, AttributeError):
-        pass
+    for path in plist_paths:
+        try:
+            with open(path, "rb") as fh:
+                tok = plistlib.load(fh).get("EnvironmentVariables", {}).get(TOKEN_KEY, "")
+            if tok and not tok.startswith("__"):
+                return tok
+        except (OSError, ValueError, plistlib.InvalidFileException, AttributeError):
+            pass
     try:
         with open(env_file) as fh:
             for line in fh:
